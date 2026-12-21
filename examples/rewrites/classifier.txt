@@ -1,0 +1,22 @@
+Classify the customer email as exactly one of: "billing", "technical", "account", "other". Output only the category.
+
+Email: I was charged twice this month.
+Category: billing
+
+Email: The app crashes when I upload a file.
+Category: technical
+
+Email: How do I change my password?
+Category: account
+
+Email: Do you have an office in Berlin?
+Category: other
+
+Email: My invoice shows the wrong VAT number.
+Category: billing
+
+Email: Sync is stuck at 99%.
+Category: technical
+
+Email: {email}
+Category:

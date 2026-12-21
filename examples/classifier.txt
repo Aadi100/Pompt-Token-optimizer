@@ -1,0 +1,32 @@
+Your task is to classify customer emails into one of the following categories: "billing", "technical", "account", or "other".
+
+Please read the email carefully. It is very very important that you only output one of the categories listed above. Do not output any other text. Do not output any other text.
+
+Here are some examples:
+
+Example 1:
+Email: I was charged twice this month.
+Category: billing
+
+Example 2:
+Email: The app crashes when I upload a file.
+Category: technical
+
+Example 3:
+Email: How do I change my password?
+Category: account
+
+Example 4:
+Email: Do you have an office in Berlin?
+Category: other
+
+Example 5:
+Email: My invoice shows the wrong VAT number.
+Category: billing
+
+Example 6:
+Email: Sync is stuck at 99%.
+Category: technical
+
+Email: {email}
+Category:

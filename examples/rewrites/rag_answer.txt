@@ -1,0 +1,14 @@
+Answer the question using only information in the documents below.
+
+Rules:
+- If the documents don't contain the answer, say "I don't know." Do not make up an answer.
+- Cite the document number you used, e.g. [doc 2].
+- Think step by step and show your reasoning before the final answer.
+- Keep the answer concise.
+
+<documents>
+{documents}
+</documents>
+
+Current date: 2026-12-19. User ID: {user_id}
+Question: {question}

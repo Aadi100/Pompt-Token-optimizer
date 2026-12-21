@@ -1,0 +1,29 @@
+You are an AI assistant. As an AI language model, your job is to extract information from invoices.
+
+I want you to read the invoice text below and extract the following fields. Make sure that you return the result as JSON that matches this example exactly:
+
+```json
+{
+  "invoice_number": "INV-001",
+  "date": "2026-01-31",
+  "total": 120.50,
+  "currency": "USD",
+  "line_items": [
+    {"description": "Widget", "quantity": 2, "unit_price": 60.25}
+  ]
+}
+```
+
+**Rules:**
+- If a field is missing, use null. Do not guess.
+- Dates must be in YYYY-MM-DD format.
+- Basically, the total should actually be the final amount due, including tax.
+
+---
+
+Invoice text:
+<invoice>
+{invoice_text}
+</invoice>
+
+Could you please return only the JSON?

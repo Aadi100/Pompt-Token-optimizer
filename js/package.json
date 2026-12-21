@@ -1,0 +1,17 @@
+{
+  "name": "promptslim",
+  "version": "0.6.0",
+  "description": "Cut prompt tokens without losing output quality: rules, LLM rewrite, A/B quality guard, analyzer. Works with any model.",
+  "type": "module",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "exports": { ".": { "types": "./src/index.d.ts", "default": "./src/index.js" } },
+  "bin": { "promptslim": "bin/promptslim.js" },
+  "files": ["src", "bin", "README.md"],
+  "scripts": { "test": "node --test test/*.test.js" },
+  "engines": { "node": ">=18" },
+  "peerDependencies": { "@anthropic-ai/sdk": "*", "openai": "*" },
+  "peerDependenciesMeta": { "@anthropic-ai/sdk": { "optional": true }, "openai": { "optional": true } },
+  "license": "MIT",
+  "keywords": ["prompt", "tokens", "llm", "optimization", "compression", "cost", "anthropic", "openai", "gemini"]
+}

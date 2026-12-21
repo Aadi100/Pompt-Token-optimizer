@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "promptslim"
+version = "0.6.0"
+description = "Cut prompt tokens without losing output quality: rules, LLM rewrite, A/B quality guard, analyzer. Works with any model."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+anthropic = ["anthropic"]
+openai = ["openai", "tiktoken"]
+gemini = ["openai", "google-genai"]
+mistral = ["openai", "mistral-common"]
+litellm = ["litellm"]
+hf = ["transformers"]
+mcp = ["mcp"]
+all = ["anthropic", "openai", "tiktoken", "mcp"]
+
+[project.scripts]
+promptslim = "promptslim.cli:main"
+
+[tool.setuptools]
+packages = ["promptslim"]
