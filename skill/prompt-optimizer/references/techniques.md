@@ -7,6 +7,11 @@ Ordered by typical saving. "Measured" means a published experiment reported the 
 | Prompt caching with stable prefix | Input cost of the repeated part, every call | Provider docs. Anthropic: cache reads 0.1x input (0.05x on Claude Opus 5.5 / Sonnet 5.5), writes 1.25x (5 min) or 2x (1 h), 512-token minimum on current models. OpenAI: automatic, 1,024-token minimum, cached input up to 90-95% cheaper. Gemini 2.5: implicit caching, 75% discount, 1,024/2,048-token minimum. | None for quality. Any change early in the prompt breaks the cache after it. |
 | Specify output length and format | Output tokens (often 4-5x the price of input) | Price lists, e.g. Claude Opus 5.5 $4 in / $20 out per 1M tokens | Too tight a limit can drop needed detail; test. Don't use max_tokens to shorten: it truncates. |
 | Short or hidden reasoning | Output tokens | Measured: Chain of Draft (arXiv 2502.18600) used as little as 7.6% of chain-of-thought tokens with matching or better accuracy on its benchmarks (best case). | Hard multi-step tasks may need more reasoning; use the model's reasoning/effort setting and test. |
+| Question-aware context selection (promptslim `slim`/`context`) | 85-90% of documents, search results, notes | Measured here, no API key: 100 held-out SQuAD 2.0 questions, each hidden in ~1,100 tokens of same-article paragraphs; cut to ~141 tokens (87%) the answer stayed in the context 96% of the time (first-N truncation: 18%, random sentences: 27%). Idea from LongLLMLingua's question-aware coarse ranking, done with BM25. | A question needs facts outside the kept sentences (multi-hop): raise the budget. |
+| Whole prompt to a budget (instructions + documents) | ~85% | Measured here: RAG prompt 1,292 -> 193 tokens with the AI instruction rewrite, answer kept 95%; instructions passed the preservation check. | Instructions alone can't go much below half without losing rules. |
+| Telegraphic instructions (max level / AI rewrite) | 20-25% by rules, 40-60% with AI rewrite | Measured here on 5 sample prompts (o200k tokens): rules 1,042 -> 827, AI rewrite -> 502 (-52%), all passing the preservation check. Style from caveman's "full" mode (drop articles, fragments). | Not A/B tested live yet; run bench/live_bench.py. |
+| Terse output line | 30-60% of output | caveman reports ~50% median vs a plain "be concise" baseline (its own offline harness, no accuracy eval). | Can drop needed detail; skip for safety warnings and step-by-step instructions. |
+| Tool output filtering (JSON nulls, long arrays, repeated log lines) | 60-90% of tool output | rtk reports up to 90% on command output; promptslim's `tool-output` does the JSON/log part. | Keep errors and the end of logs (done automatically). |
 | Remove filler, repetition, hedges | 5-30% of input on hand-written prompts | promptslim measurements on sample prompts (estimates) | Low, if constraints are preserved (run the check). |
 | Learned compression (LLMLingua family) | 2-20x input on long contexts | Measured: LLMLingua (arXiv 2310.05736) up to 20x with small loss on GSM8K but 8-13 point drops on BBH at 5-7x. LLMLingua-2 (arXiv 2403.12968): 2-5x, 1.6-2.9x faster end to end. | Output is hard to read; bigger losses on reasoning tasks. Best for long retrieved context, not instructions. |
 | Fewer few-shot examples | Input | Common practice; test the cut | Format drift if the kept examples don't cover the cases. |
@@ -15,6 +20,8 @@ Ordered by typical saving. "Measured" means a published experiment reported the 
 | Reasoning before answer in JSON | Quality at same tokens | Measured: "Let Me Speak Freely?" (arXiv 2408.02442): strict JSON hurt reasoning (GPT-3.5 GSM8K ~77% -> ~49%), mostly from answer-before-reasoning; JSON helped classification. | None if you keep reasoning first or use built-in reasoning. |
 | Route easy tasks to a smaller model | Cost per call | Measured: RouteLLM (arXiv 2406.18665) reported over 2x cost cuts in some settings. | Quality drop on hard inputs; route only after an A/B test. |
 | Summarize old conversation turns | Input on long chats | Provider compaction features; common practice | Lost details; keep decisions and open items. |
+
+Warning from controlled studies: blind truncation of instructions backfires. A pre-registered trial (arXiv 2603.23525) found 80% truncation raised total cost (longer answers) and lowered similarity; 50% was the sweet spot. Another (arXiv 2603.23527) saw outputs grow up to 56x when truncation removed the task. Cut context hard, instructions carefully.
 
 ## Sources
 
@@ -28,3 +35,8 @@ Ordered by typical saving. "Measured" means a published experiment reported the 
 - Anthropic prompt caching: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 - OpenAI prompt caching: https://developers.openai.com/api/docs/guides/prompt-caching
 - Gemini implicit caching: https://developers.googleblog.com/en/gemini-2-5-models-now-support-implicit-caching/
+- caveman (MIT): https://github.com/JuliusBrussee/caveman
+- rtk: https://github.com/rtk-ai/rtk
+- Selective Context: https://arxiv.org/abs/2310.06201
+- Prompt compression trials: https://arxiv.org/abs/2603.23525, https://arxiv.org/abs/2603.23527
+- SQuAD 2.0 (CC BY-SA 4.0): https://rajpurkar.github.io/SQuAD-explorer/

@@ -1,5 +1,31 @@
 # Sample results
 
+## Round 6 (v0.7.0): the 1000 -> 150 goal
+
+Measured offline, no API key. Quality check: SQuAD 2.0 questions, each with its answer paragraph hidden among other paragraphs from the same article (~1,100 tokens). "Answer kept" = the gold answer is still in the compressed text. Tuning used questions 100-300; the numbers below are on the held-out questions 0-100.
+
+**Documents only** (`compress_context` / `context`):
+
+| Budget | Tokens | Cut | Answer kept | First-N cut, same budget | Random sentences |
+|---|---|---|---|---|---|
+| 100 | 1,097 -> ~93 | 92% | 91% | - | - |
+| 150 | 1,097 -> ~141 | 87% | 96% | 18% | 27% |
+| 250 | 1,097 -> ~240 | 78% | 99% | - | - |
+
+**Whole RAG prompt** (instructions + documents + question, `slim`):
+
+| Budget | Instructions | Tokens | Cut | Answer kept | Rules kept (check) |
+|---|---|---|---|---|---|
+| 150 | rules only (max level) | 1,292 -> 240 | 81% | 85% | pass |
+| 200 | rules only | 1,292 -> 264 | 80% | 91% | pass |
+| 200 | AI telegraphic rewrite | 1,292 -> 193 | 85% | 95% | pass |
+| 300 | AI telegraphic rewrite | 1,292 -> 290 | 78% | 97% | pass |
+
+**Instructions only** (o200k tokens, the 5 examples, 1,042 total): safe 931 (-11%), aggressive 896 (-14%), new max level 827 (-21%), AI rewrite in max style (`examples/rewrites_max/`) 502 (-52%), all passing the preservation check. On 1,500 public prompts the max level had 0 check failures.
+
+What this means: 1,000 -> 150 is reachable when most of a prompt is documents, history or tool output. Instructions alone stop near half: cutting rules harder loses rules (a 2026 controlled trial, arXiv 2603.23525, found 80% truncation raised total cost through longer answers). Answer quality with a live model is not measured yet: run `bench/live_bench.py` with your key.
+
+
 Five realistic, hand-written prompts in `examples/`. Token counts below are **real counts with OpenAI's o200k_base tokenizer** (via gpt-tokenizer). Claude, Gemini and Llama tokenizers give different absolute numbers; the percentages are what to compare.
 
 | Prompt | Original | Safe rules | Aggressive rules | Model rewrite (basic mode) |

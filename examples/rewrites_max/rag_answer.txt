@@ -1,0 +1,10 @@
+Answer only from documents below.
+- Not in documents: say "I don't know." Do not make up answers.
+- Cite doc number, e.g. [doc 2].
+- Think step by step; show reasoning before final answer.
+- Concise.
+<documents>
+{documents}
+</documents>
+Date: 2026-12-19. User ID: {user_id}
+Question: {question}

@@ -1,0 +1,11 @@
+Extract invoice fields as JSON exactly like:
+```json
+{"invoice_number":"INV-001","date":"2026-01-31","total":120.50,"currency":"USD","line_items":[{"description":"Widget","quantity":2,"unit_price":60.25}]}
+```
+- Missing field: null. Do not guess.
+- Dates: YYYY-MM-DD.
+- total = final amount due incl. tax.
+Return only JSON.
+<invoice>
+{invoice_text}
+</invoice>

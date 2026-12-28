@@ -220,6 +220,27 @@ export function ruleGenericRole(text) {
     "", text, "im");
 }
 
+export function ruleTerse(text) {
+  let n = 0, k;
+  for (const [pat, repl] of RULE_DATA.terseSubs) {
+    [text, k] = sub(pat, repl, text, "i"); n += k;
+  }
+  text = text.replace(/[ \t]{2,}/g, " ").replace(/(?<=\w) +([,.;:])/g, "$1");
+  return [capAfter(text), n];
+}
+
+const ARTICLE = /(?<![\w'*_"\u201c-])(?:the|an|a)(?=[ \t]+[A-Za-z(\x00\x01])(?!\s+(?:few|little|lot|bit|number|couple|while|total|majority|minimum|maximum|max|min)\b)\s+/gi;
+
+export function ruleArticles(text) {
+  let n = 0;
+  text = text.replace(ARTICLE, (m, offset, whole) => {
+    n++;
+    const before = whole.slice(Math.max(0, offset - 2), offset);
+    return /[A-Z]/.test(m[0]) && (!before || "\n.!?:\x01".includes(before[before.length - 1]) || before.endsWith(". ")) ? "\x02" : "";
+  });
+  return [capAfter(text), n];
+}
+
 export const RULES = [
   { id: "filler", level: "safe", description: "Remove politeness, preambles and sign-offs", fn: ruleFiller },
   { id: "phrases", level: "safe", description: "Replace wordy phrases with short ones", fn: rulePhrases },
@@ -228,10 +249,12 @@ export const RULES = [
   { id: "generic-role", level: "aggressive", description: "Drop information-free role lines", fn: ruleGenericRole },
   { id: "intensifiers", level: "aggressive", description: "Drop empty intensifiers (really, basically...)", fn: ruleIntensifiers },
   { id: "markdown", level: "aggressive", description: "Drop bold markers and horizontal rules", fn: ruleMarkdown },
+  { id: "terse", level: "max", description: "Telegraphic instructions: imperative verbs, fewer connectors", fn: ruleTerse },
+  { id: "articles", level: "max", description: "Drop a/an/the", fn: ruleArticles },
   { id: "whitespace", level: "safe", description: "Normalize spaces and blank lines", fn: ruleWhitespace },
 ];
 
-const LEVELS = { safe: new Set(["safe"]), aggressive: new Set(["safe", "aggressive"]) };
+const LEVELS = { safe: new Set(["safe"]), aggressive: new Set(["safe", "aggressive"]), max: new Set(["safe", "aggressive", "max"]) };
 
 /**
  * Apply deterministic rules.
@@ -242,10 +265,10 @@ export function optimize(text, opts = {}) {
   const level = opts.level || "safe";
   const counter = opts.counter || estimateTokens;
   const skip = new Set(opts.skip || []);
-  if (!LEVELS[level]) throw new Error("level must be safe or aggressive");
+  if (!LEVELS[level]) throw new Error("level must be safe, aggressive or max");
   let work = text.replace(/\r\n/g, "\n");
   const applied = {};
-  if (level === "aggressive" && !skip.has("json")) {
+  if ((level === "aggressive" || level === "max") && !skip.has("json")) {
     let k; [work, k] = ruleJsonMinify(work);
     if (k) applied.json = k;
   }
@@ -269,18 +292,20 @@ export function optimize(text, opts = {}) {
 
 const MODAL = /\b(?:must|never|always|only|do not|don't|dont|not|no|avoid|unless|except|required?|forbidden|cannot|can't|shall|should)\b/i;
 const NEG = /\b(?:never|not|no|don't|dont|avoid|cannot|can't|forbidden|without|except|unless)\b/i;
-const STOP = new Set(("a an the and or of to in on at for with by from as is are be this that it its your you we our " +
+export const STOP_WORDS = new Set(("a an the and or of to in on at for with by from as is are be this that it its your you we our " +
   "will shall should must can may please if then than so do does " +
   "important note make sure order event very really basically actually above below listed provided following any just simply kindly would like want need should could them they their there which what when where who how into also always only").split(" "));
 
 const extract = (src, text, flags = "g") => [...text.matchAll(new RegExp(src, flags))].map((m) => m[0]);
+export function stemWord(w) { return stem(w); }
+
 function stem(w) {
   for (const [suf, min] of [["ing", 6], ["ed", 5], ["es", 5], ["s", 4]]) {
     if (w.length >= min && w.endsWith(suf) && !w.endsWith("ss")) return w.slice(0, -suf.length);
   }
   return w;
 }
-const contentWords = (s) => new Set((s.toLowerCase().match(/[a-z0-9]+/g) || []).filter((w) => !STOP.has(w) && w.length > 2).map(stem));
+const contentWords = (s) => new Set((s.toLowerCase().match(/[a-z0-9]+/g) || []).filter((w) => !STOP_WORDS.has(w) && w.length > 2).map(stem));
 const ws = (s) => s.replace(/\s+/g, " ").trim();
 
 function sentences(text) {

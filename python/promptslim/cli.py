@@ -28,7 +28,7 @@ def main(argv=None) -> int:
 
     o = sub.add_parser("optimize", help="rewrite a prompt (rules; add --llm for a model rewrite)")
     o.add_argument("file")
-    o.add_argument("--level", choices=["safe", "aggressive"], default="safe")
+    o.add_argument("--level", choices=["safe", "aggressive", "max"], default="safe")
     o.add_argument("--llm", metavar="MODEL", help="also run a model rewrite with this model")
     o.add_argument("--out")
     o.add_argument("--diff", action="store_true")
@@ -37,6 +37,12 @@ def main(argv=None) -> int:
     k = sub.add_parser("check", help="offline preservation check between two prompts")
     k.add_argument("original")
     k.add_argument("optimized")
+
+    for name, hlp in (("slim", "shrink a whole prompt toward a token budget"),
+                      ("context", "keep only the sentences of a document that a question needs"),
+                      ("tool-output", "shrink JSON, logs or command output before it goes into a prompt")):
+        x = sub.add_parser(name, help=hlp, add_help=False)
+        x.add_argument("rest", nargs=argparse.REMAINDER)
 
     sc = sub.add_parser("scan", help="find the prompts in a project and rank them by size")
     sc.add_argument("folder", nargs="?", default=".")
@@ -79,6 +85,9 @@ def main(argv=None) -> int:
     sub.add_parser("mcp", help="run the MCP server over stdio")
 
     args = p.parse_args(argv)
+
+    if args.cmd in ("slim", "context", "tool-output"):
+        return core.main([args.cmd] + args.rest)
 
     if args.cmd == "scan":
         return core.main(["scan", args.folder, "--top", str(args.top)] + (["--json"] if args.json else []))

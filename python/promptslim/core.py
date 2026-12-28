@@ -26,7 +26,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 # ---------------------------------------------------------------------------
 # Token estimation
@@ -413,6 +413,53 @@ def rule_generic_role(text: str) -> Tuple[str, int]:
     return text, n
 
 
+_KEEP_BEFORE = r"(?!\s+(?:short|brief|concise|long|careful|carefully|strict|strictly|few|little|small|large|clear|clearly|important|precise|precisely)\b)"
+_TERSE_SUBS: List[Tuple[str, str]] = [
+    # modal openers -> plain imperative (meaning kept: imperative is already an instruction)
+    (r"(?:(?<=^)|(?<=[.!?]\s)|(?<=\n)|(?<=\n[-*] )|(?<=\n\d\. )|(?<=\x01))you (?:must|have to|are required to) (?:always )?not\s+", "Don't "),
+    (r"(?:(?<=^)|(?<=[.!?]\s)|(?<=\n)|(?<=\n[-*] )|(?<=\n\d\. )|(?<=\x01))you (?:are not allowed to|may not|must never|should never|will never)\s+", "Never "),
+    (r"(?:(?<=^)|(?<=[.!?]\s)|(?<=\n)|(?<=\n[-*] )|(?<=\n\d\. )|(?<=\x01))you (?:must|have to|are required to|are expected to|will|can|may)\s+(?!not\b|never\b|be able\b|have\b)", "\x02"),
+    # wordy connectors
+    (r"\bhere (?:are|is) (?:some|a few|the|an?) (examples?)\b:?", r"\1:"),
+    (r"\bthe following\s+", ""),
+    (r"\b(?:which|that) (?:is|are) (provided|given|shown|listed|included) (below|above)\b", r"\2"),
+    (r",? (?:which|that) (?:is|are) (provided|given|shown|listed) (?:below|above)", ""),
+    (r"\bat the end of (?:your|the) (?:response|answer|reply)\b", "at the end"),
+    (r"\b(?:in|within) (?:your|the) (?:response|answer|reply)\b", ""),
+    (r"\bfor example,?\s", "e.g. "),
+    (r"\bthat is,\s", "i.e. "),
+    (r"\bis able to\b", "can"),
+    (r"\bas well\b", "too"),
+    (r"\b(?:extremely|incredibly|truly|really)" + _KEEP_BEFORE + r"\s+", ""),
+]
+
+
+def rule_terse(text: str) -> Tuple[str, int]:
+    """Telegraphic instructions (max level): imperative instead of 'you must', fewer
+    connectors, no empty adverbs. Negations and conditions are never removed."""
+    n = 0
+    for pat, repl in _TERSE_SUBS:
+        text, k = _sub(pat, repl, text, re.I)
+        n += k
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"(?<=\w) +([,.;:])", r"\1", text)
+    return _cap_after(text), n
+
+
+def rule_articles(text: str) -> Tuple[str, int]:
+    """Drop 'a', 'an', 'the' (max level). Models read article-less instructions the
+    same way; quoted text, code, tags and data are protected before this runs."""
+    pat = r"(?<![\w'*_\"\u201c-])(?:the|an|a)(?=[ \t]+[A-Za-z(\x00\x01])(?!\s+(?:few|little|lot|bit|number|couple|while|total|majority|minimum|maximum|max|min)\b)\s+"
+
+    def drop(m: "re.Match[str]") -> str:
+        before = m.string[max(0, m.start() - 2): m.start()]
+        # keep sentence-initial capitalised "A"/"The" only when it starts a list label like "A)" -- never the case here
+        return "\x02" if (m.group(0)[0].isupper() and (not before or before[-1] in "\n.!?:\x01" or before.endswith(". "))) else ""
+
+    text, n = re.subn(pat, drop, text, flags=re.I)
+    return _cap_after(text), n
+
+
 RULES: List[Rule] = [
     Rule("filler", "safe", "Remove politeness, preambles and sign-offs", rule_filler),
     Rule("phrases", "safe", "Replace wordy phrases with short ones", rule_phrases),
@@ -421,10 +468,12 @@ RULES: List[Rule] = [
     Rule("generic-role", "aggressive", "Drop information-free role lines", rule_generic_role),
     Rule("intensifiers", "aggressive", "Drop empty intensifiers (really, basically...)", rule_intensifiers),
     Rule("markdown", "aggressive", "Drop bold markers and horizontal rules", rule_markdown),
+    Rule("terse", "max", "Telegraphic instructions: imperative verbs, fewer connectors", rule_terse),
+    Rule("articles", "max", "Drop a/an/the", rule_articles),
     Rule("whitespace", "safe", "Normalize spaces and blank lines", rule_whitespace),
 ]
 
-LEVELS = {"safe": {"safe"}, "aggressive": {"safe", "aggressive"}}
+LEVELS = {"safe": {"safe"}, "aggressive": {"safe", "aggressive"}, "max": {"safe", "aggressive", "max"}}
 
 
 @dataclass
@@ -458,14 +507,14 @@ def optimize(
     counter: Callable[[str], int] = estimate_tokens,
     skip: Optional[List[str]] = None,
 ) -> OptimizeResult:
-    """Apply deterministic rules. `level` is "safe" or "aggressive"."""
+    """Apply deterministic rules. `level` is "safe", "aggressive" or "max" (telegraphic)."""
     if level not in LEVELS:
         raise ValueError(f"level must be one of {sorted(LEVELS)}")
     allowed = LEVELS[level]
     skip = set(skip or [])
     work = text.replace("\r\n", "\n")
     applied: Dict[str, int] = {}
-    if level == "aggressive" and "json" not in skip:
+    if level in ("aggressive", "max") and "json" not in skip:
         work, k = rule_json_minify(work)
         if k:
             applied["json"] = k
@@ -926,6 +975,417 @@ def render_report(result: dict, calls_per_day: int = 0, price_in: float = 0.0, p
 
 
 # ---------------------------------------------------------------------------
+# Context compression: keep only what the question needs
+# (query-aware extractive compression, in the spirit of LongLLMLingua's coarse
+# document ranking and Selective Context's information scoring, done with
+# BM25 statistics instead of a language model so it runs anywhere, offline)
+# ---------------------------------------------------------------------------
+
+_PROSE_SENT = re.compile(r"(?<=[.!?])[\"')\]]*\s+(?=[\"'(\[]?[A-Z0-9])")
+_ABBREV_END = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|vs|etc|e\.g|i\.e|No|Fig|Inc|Ltd|Co|Gen|Gov|Lt|Col|Sgt|Mt|U\.S|U\.K)\.|\b[A-Z]\.)$")
+_Q_TYPE = [
+    (re.compile(r"(?i)\b(?:when|what year|which year|what date|how long ago|what century|what decade)\b"),
+     re.compile(r"\b(?:1\d{3}|20\d{2}|\d{1,2}(?:st|nd|rd|th)|century|centuries|decade|year|years|BC|AD|BCE|CE|January|February|March|April|May|June|July|August|September|October|November|December)\b")),
+    (re.compile(r"(?i)\b(?:how many|how much|what percentage|what percent|how far|how large|how big|how tall|how old|what number|what amount)\b"),
+     re.compile(r"\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|million|billion|percent)\b", re.I)),
+    (re.compile(r"(?i)\b(?:who|whom|whose)\b"), re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b")),
+    (re.compile(r"(?i)\bwhere\b"), re.compile(r"\b(?:in|at|near|from)\s+[A-Z][a-z]+")),
+]
+
+
+def _split_sentences(par: str) -> List[str]:
+    raw = _PROSE_SENT.split(par.strip())
+    out: List[str] = []
+    for piece in raw:
+        if out and _ABBREV_END.search(out[-1]):
+            out[-1] = out[-1] + " " + piece
+        else:
+            out.append(piece)
+    return [x for x in out if x.strip()]
+
+
+def _terms(s: str) -> List[str]:
+    return [_stem(w) for w in re.findall(r"[a-z0-9]+", s.lower()) if w not in _STOP and len(w) > 1]
+
+
+def _one_edit(a: str, b: str) -> bool:
+    """True if a and b differ by one substitution, insertion, deletion or swap."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]])
+    if len(a) > len(b):
+        a, b = b, a
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    return a[i:] == b[i + 1:]
+
+
+@dataclass
+class ContextResult:
+    compressed: str
+    tokens_before: int
+    tokens_after: int
+    kept_sentences: int
+    total_sentences: int
+
+    @property
+    def saved_pct(self) -> float:
+        return 100.0 * (self.tokens_before - self.tokens_after) / self.tokens_before if self.tokens_before else 0.0
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["saved_pct"] = round(self.saved_pct, 1)
+        return d
+
+
+def compress_context(
+    text: str,
+    query: str = "",
+    budget: Optional[int] = None,
+    ratio: Optional[float] = None,
+    counter: Callable[[str], int] = estimate_tokens,
+    keep_order: bool = True,
+) -> ContextResult:
+    """Shrink documents, retrieved passages or notes to the sentences that matter.
+
+    With a query (the user's question or task), sentences are ranked by BM25
+    relevance plus answer-type cues (dates for "when", numbers for "how many"...).
+    Without one, by information: rare terms, numbers and names, minus repetition.
+    Keeps sentences until `budget` tokens (or `ratio` of the original) and returns
+    them in original order. Code blocks and tables are kept whole when chosen.
+    """
+    import math as _m
+
+    before = counter(text)
+    if budget is None:
+        budget = max(1, int(before * (ratio if ratio is not None else 0.5)))
+    if before <= budget:
+        return ContextResult(text, before, before, 0, 0)
+
+    # Units: paragraphs -> sentences; fenced code and table rows stay whole.
+    paras = re.split(r"\n\s*\n", text.strip())
+    units: List[Tuple[int, int, str]] = []  # (para index, sentence index, text)
+    for pi, par in enumerate(paras):
+        if _FENCE.search(par) or re.search(r"(?m)^\s*\|.*\|\s*$", par):
+            units.append((pi, 0, par))
+            continue
+        lines = par.split("\n")
+        si = 0
+        for line in lines:
+            parts = _split_sentences(line) if len(line) > 80 else [line]
+            for sent in parts:
+                if sent.strip():
+                    units.append((pi, si, sent.strip()))
+                    si += 1
+    n = len(units)
+    toks = [_terms(u[2]) for u in units]
+    df: Dict[str, int] = {}
+    for t in toks:
+        for w in set(t):
+            df[w] = df.get(w, 0) + 1
+    idf = {w: _m.log(1 + (n - c + 0.5) / (c + 0.5)) for w, c in df.items()}
+    avgdl = sum(len(t) for t in toks) / max(1, n)
+    q = _terms(query)
+    qset = set(q)
+    # Typos and word forms in the question ("snowbaorder", "pleuobrachia"): map each
+    # unknown query term to vocabulary words that share a 5-letter prefix or differ by one edit.
+    vocab = set(df)
+    for w in list(qset):
+        if w in vocab or len(w) < 5:
+            continue
+        for v in vocab:
+            if abs(len(v) - len(w)) <= 2 and (v[:5] == w[:5] or _one_edit(v, w)):
+                qset.add(v)
+    cues = [cue for qre, cue in _Q_TYPE if query and qre.search(query)]
+
+    # Paragraph-level relevance (coarse stage): how much of the query each paragraph covers.
+    para_terms: Dict[int, set] = {}
+    for (pi, _, _), t in zip(units, toks):
+        para_terms.setdefault(pi, set()).update(t)
+    para_score = {}
+    for pi, ts in para_terms.items():
+        para_score[pi] = sum(idf.get(w, 0) for w in qset & ts) if qset else 0.0
+    top_para = max(para_score.values()) if para_score else 0.0
+
+    scores = []
+    for i, ((pi, si, sent), t) in enumerate(zip(units, toks)):
+        tf: Dict[str, int] = {}
+        for w in t:
+            tf[w] = tf.get(w, 0) + 1
+        if qset:
+            k1, b = 1.2, 0.75
+            dl = len(t) or 1
+            sc = sum(idf.get(w, 0) * tf[w] * (k1 + 1) / (tf[w] + k1 * (1 - b + b * dl / avgdl)) for w in qset if w in tf)
+            if cues and sc > 0:
+                sc *= 1.0 + 0.35 * sum(1 for c in cues if c.search(sent))
+            if top_para > 0:
+                sc += 0.6 * para_score[pi] / top_para * (1.0 if sc > 0 else 0.4)
+        else:
+            uniq = set(t)
+            sc = sum(idf.get(w, 0) for w in uniq) / _m.sqrt(len(uniq) + 1)
+            sc += 0.3 * len(re.findall(r"\d", sent)) ** 0.5 + 0.2 * len(re.findall(r"\b[A-Z][a-z]+", sent)) ** 0.5
+            if si == 0:
+                sc *= 1.15  # topic sentences
+        scores.append(sc)
+
+    if qset and n > 1:  # a sentence right next to a strong hit often holds the answer
+        base = list(scores)
+        for i in range(n):
+            nb = [base[j] for j in (i - 1, i + 1) if 0 <= j < n and units[j][0] == units[i][0]]
+            if nb:
+                scores[i] += 0.25 * max(nb)
+    cost = [counter(u[2]) + 1 for u in units]
+    order = sorted(range(n), key=lambda i: (-scores[i], i))
+    chosen: List[int] = []
+    used = 0
+    kept_terms: List[set] = []
+    for i in order:
+        if used + cost[i] > budget:
+            continue
+        t = set(toks[i])
+        if t and any(len(t & k) / len(t) > 0.85 for k in kept_terms):
+            continue  # near-duplicate of something already kept
+        chosen.append(i)
+        used += cost[i]
+        kept_terms.append(t)
+        if used >= budget:
+            break
+    if not chosen:  # budget smaller than any sentence: hard-cut the best one
+        best = order[0]
+        words = units[best][2].split()
+        cut = []
+        for w in words:
+            if counter(" ".join(cut + [w])) > budget:
+                break
+            cut.append(w)
+        return ContextResult(" ".join(cut), before, counter(" ".join(cut)), 1, n)
+    if keep_order:
+        chosen.sort()
+    out_paras: List[List[str]] = []
+    last_pi = None
+    for i in chosen:
+        pi = units[i][0]
+        if pi != last_pi:
+            out_paras.append([])
+            last_pi = pi
+        out_paras[-1].append(units[i][2])
+    compressed = "\n".join(" ".join(p) for p in out_paras)
+    return ContextResult(compressed, before, counter(compressed), len(chosen), n)
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _prune_json(obj, max_items: int):
+    if isinstance(obj, dict):
+        return {k: _prune_json(v, max_items) for k, v in obj.items() if v not in (None, "", [], {})}
+    if isinstance(obj, list):
+        items = [_prune_json(v, max_items) for v in obj[:max_items]]
+        if len(obj) > max_items:
+            items.append(f"...(+{len(obj) - max_items} more)")
+        return items
+    return obj
+
+
+def slim_tool_output(text: str, max_items: int = 20, max_lines: int = 60) -> str:
+    """Shrink tool results, API responses and logs before they enter a prompt
+    (in the spirit of rtk's command-output filters): minify JSON and drop empty
+    fields, cap long arrays, strip colour codes, fold repeated lines, keep errors."""
+    raw = text.strip()
+    try:
+        obj = json.loads(raw)
+        return json.dumps(_prune_json(obj, max_items), separators=(",", ":"), ensure_ascii=False)
+    except (ValueError, TypeError):
+        pass
+    lines = [_ANSI.sub("", l).rstrip() for l in raw.splitlines()]
+    folded: List[str] = []
+    prev_key, count = None, 0
+    for line in lines:
+        key = re.sub(r"\d+", "#", line.strip())
+        if key == prev_key:
+            count += 1
+            continue
+        if count > 1:
+            folded.append(f"  (previous line x{count})")
+        folded.append(line)
+        prev_key, count = key, 1
+    if count > 1:
+        folded.append(f"  (previous line x{count})")
+    folded = [l for l in folded if l.strip()]
+    if len(folded) <= max_lines:
+        return "\n".join(folded)
+    important = re.compile(r"(?i)\b(?:error|exception|fail(?:ed|ure)?|fatal|panic|warn(?:ing)?|traceback|assert)\b")
+    head, tail = folded[: max_lines // 3], folded[-max_lines // 3:]
+    middle = [l for l in folded[max_lines // 3: -max_lines // 3] if important.search(l)][: max_lines // 3]
+    skipped = len(folded) - len(head) - len(tail) - len(middle)
+    return "\n".join(head + middle + [f"...({skipped} lines skipped)"] + tail)
+
+
+_TURN = re.compile(r"(?im)^(user|human|customer|assistant|ai|bot|agent|system)\s*:\s*")
+
+
+def compress_history(history, query: str = "", budget: Optional[int] = None, keep_last: int = 2,
+                     counter: Callable[[str], int] = estimate_tokens):
+    """Shorten a conversation: keep the last `keep_last` turns word for word and
+    reduce older turns to the sentences most related to the current question.
+    Accepts a list of {"role", "content"} dicts or "User: ... / Assistant: ..." text;
+    returns the same shape."""
+    as_text = isinstance(history, str)
+    if as_text:
+        parts = _TURN.split(history.strip())
+        msgs = []
+        if parts and parts[0].strip():
+            msgs.append({"role": "note", "content": parts[0].strip()})
+        for i in range(1, len(parts) - 1, 2):
+            msgs.append({"role": parts[i], "content": parts[i + 1].strip()})
+    else:
+        msgs = [dict(m) for m in history]
+    total = sum(counter(m["content"]) for m in msgs)
+    if budget is None:
+        budget = total // 2
+    if total <= budget or len(msgs) <= keep_last:
+        return history
+    recent = msgs[-keep_last:]
+    older = msgs[:-keep_last]
+    left = max(0, budget - sum(counter(m["content"]) for m in recent))
+    older_total = sum(counter(m["content"]) for m in older) or 1
+    out = []
+    for m in older:
+        share = int(left * counter(m["content"]) / older_total)
+        if share < 8:
+            continue  # nothing useful fits: drop the turn
+        c = compress_context(m["content"], query or recent[-1]["content"], budget=share, counter=counter)
+        out.append({"role": m["role"], "content": c.compressed})
+    out += recent
+    if as_text:
+        return "\n".join((f"{m['role']}: " if m["role"] != "note" else "") + m["content"] for m in out)
+    return out
+
+
+@dataclass
+class SlimResult:
+    prompt: str
+    tokens_before: int
+    tokens_after: int
+    query: str
+    parts: List[Dict] = field(default_factory=list)
+    check: Optional[dict] = None
+
+    @property
+    def saved_pct(self) -> float:
+        return 100.0 * (self.tokens_before - self.tokens_after) / self.tokens_before if self.tokens_before else 0.0
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["saved_pct"] = round(self.saved_pct, 1)
+        return d
+
+
+_CONTEXT_TAGS = r"documents?|context|data|sources?|search_results?|passages?|articles?|transcript|knowledge|reference|retrieved|notes?|kb"
+_HISTORY_TAGS = r"history|conversation|chat_history|chat|messages|dialogue"
+_TOOL_TAGS = r"tool_output|tool_result|tool_results|function_result|logs?|output|api_response|observation"
+_SEGMENT = re.compile(
+    r"<(?P<tag>(?:" + _CONTEXT_TAGS + "|" + _HISTORY_TAGS + "|" + _TOOL_TAGS + r"))(?P<attrs>\b[^>]*)>(?P<body>[\s\S]*?)</(?P=tag)\s*>",
+    re.I,
+)
+
+
+def _find_query(text: str) -> str:
+    m = list(re.finditer(r"(?im)^\s*(?:\w+\s+)?(?:question|query|task|request|ask)\s*:\s*(.+)$", text))
+    for mm in reversed(m):
+        if not re.fullmatch(r"\s*\{\{?\s*\w+\s*\}?\}\s*", mm.group(1)):
+            return mm.group(1).strip()
+    tail = _SEGMENT.sub(" ", text)[-600:]
+    qs = re.findall(r"[^.!?\n]{8,}\?", tail)
+    return qs[-1].strip() if qs else ""
+
+
+def _prune_examples(text: str, keep: int = 3) -> Tuple[str, int]:
+    """Keep at most `keep` few-shot examples, preferring different labels."""
+    pat = re.compile(r"(?ims)(^[ \t]*(?:example\s*\d*\s*:\s*\n)?[ \t]*(?:email|input|text|review|ticket|q|question|user)\s*:[^\n]*\n[ \t]*(?:category|label|output|answer|a|sentiment|intent|class)\s*:\s*([^\n]*)\n?)")
+    blocks = list(pat.finditer(text))
+    filled = [b for b in blocks if b.group(2).strip() and not re.match(r"\s*\{", b.group(2))]
+    if len(filled) <= keep:
+        return text, 0
+    chosen, labels = [], set()
+    for b in filled:  # first pass: one per label
+        lab = b.group(2).strip().lower()
+        if lab not in labels and len(chosen) < keep:
+            chosen.append(b)
+            labels.add(lab)
+    for b in filled:
+        if len(chosen) >= keep:
+            break
+        if b not in chosen:
+            chosen.append(b)
+    drop = [b for b in filled if b not in chosen]
+    for b in sorted(drop, key=lambda b: -b.start()):
+        text = text[: b.start()] + text[b.end():]
+    return re.sub(r"\n{3,}", "\n\n", text), len(drop)
+
+
+def slim(text: str, query: str = "", budget: Optional[int] = None, level: str = "max",
+         max_examples: Optional[int] = 3, counter: Callable[[str], int] = estimate_tokens) -> SlimResult:
+    """Shrink a whole prompt toward a token budget, part by part:
+    instructions get the rule rewrite, <documents>/<context> blocks keep only what the
+    question needs, <history> keeps recent turns and the relevant older lines,
+    <tool_output>/<logs> are filtered, and few-shot examples are cut to `max_examples`."""
+    before = counter(text)
+    query = query or _find_query(text)
+    parts: List[Dict] = []
+    segs = list(_SEGMENT.finditer(text))
+    holder = text
+    bodies = []
+    for i, m in enumerate(reversed(segs)):
+        idx = len(segs) - 1 - i
+        holder = holder[: m.start("body")] + f"\x03SEG{idx}\x03" + holder[m.end("body"):]
+    for idx, m in enumerate(segs):
+        tag = m.group("tag").lower()
+        kind = "history" if re.fullmatch(_HISTORY_TAGS, tag) else "tool" if re.fullmatch(_TOOL_TAGS, tag) else "context"
+        bodies.append((kind, tag, m.group("body")))
+    # 1. instructions (everything outside the segments)
+    instr = holder
+    removed_examples = 0
+    if max_examples is not None and level == "max":
+        instr, removed_examples = _prune_examples(instr, max_examples)
+    opt = optimize(instr, level, counter)
+    instr_out = opt.optimized
+    parts.append({"part": "instructions", "before": counter(re.sub(r"\x03SEG\d+\x03", "", holder)),
+                  "after": counter(re.sub(r"\x03SEG\d+\x03", "", instr_out)), "examples_removed": removed_examples})
+    # 2. segments
+    seg_before = [counter(b) for _, _, b in bodies]
+    fixed = counter(re.sub(r"\x03SEG\d+\x03", "", instr_out))
+    # Context keeps at least half the budget: dropping the facts a question needs costs
+    # more quality than a few extra instruction tokens. The result can then run over
+    # budget, which the report shows (the AI rewrite in the skill closes that gap).
+    room = None if budget is None else max(budget - fixed, budget // 2)
+    total_seg = sum(seg_before) or 1
+    new_bodies = []
+    for (kind, tag, body), nb in zip(bodies, seg_before):
+        share = None if room is None else max(1, int(room * nb / total_seg))
+        if kind == "tool":
+            out = slim_tool_output(body)
+            if share is not None and counter(out) > share:
+                out = compress_context(out, query, budget=share, counter=counter).compressed
+        elif kind == "history":
+            out = compress_history(body, query, budget=share if share is not None else nb // 2, counter=counter)
+        else:
+            out = compress_context(body, query, budget=share, ratio=None if share else 0.35, counter=counter).compressed
+        lead = "\n" if body.startswith("\n") else ""
+        trail = "\n" if body.endswith("\n") else ""
+        new_bodies.append(lead + out.strip() + trail)
+        parts.append({"part": f"<{tag}> ({kind})", "before": nb, "after": counter(out)})
+    result = re.sub(r"\x03SEG(\d+)\x03", lambda m: new_bodies[int(m.group(1))], instr_out)
+    chk = check_preservation(re.sub(r"\x03SEG\d+\x03", "", holder), re.sub(r"\x03SEG\d+\x03", "", instr_out)).to_dict()
+    return SlimResult(result, before, counter(result), query, parts, chk)
+
+
+# ---------------------------------------------------------------------------
 # Project scan: find the prompts in a codebase and rank them by size
 # ---------------------------------------------------------------------------
 
@@ -1155,6 +1615,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     k = sub.add_parser("check", help="preservation check between two prompts")
     k.add_argument("original")
     k.add_argument("optimized")
+    sl = sub.add_parser("slim", help="shrink a whole prompt toward a token budget (instructions, documents, history, tool output)")
+    sl.add_argument("file")
+    sl.add_argument("--budget", type=int, help="target tokens for the whole prompt")
+    sl.add_argument("--query", default="", help="the question/task; found automatically if omitted")
+    sl.add_argument("--level", choices=sorted(LEVELS), default="max")
+    sl.add_argument("--keep-examples", type=int, default=3)
+    sl.add_argument("--out")
+    sl.add_argument("--json", action="store_true")
+    cx = sub.add_parser("context", help="keep only the sentences of a document that a question needs")
+    cx.add_argument("file")
+    cx.add_argument("--query", default="")
+    cx.add_argument("--budget", type=int)
+    cx.add_argument("--ratio", type=float)
+    to = sub.add_parser("tool-output", help="shrink JSON, logs or command output before it goes into a prompt")
+    to.add_argument("file")
+    to.add_argument("--max-items", type=int, default=20)
+    to.add_argument("--max-lines", type=int, default=60)
     sc = sub.add_parser("scan", help="find the prompts in a project and rank them by size")
     sc.add_argument("folder", nargs="?", default=".")
     sc.add_argument("--json", action="store_true")
@@ -1198,6 +1675,36 @@ def main(argv: Optional[List[str]] = None) -> int:
         r = check_preservation(_read(args.original), _read(args.optimized))
         print(json.dumps(r.to_dict(), indent=2, ensure_ascii=False))
         return 0 if r.passed else 2
+    if args.cmd == "slim":
+        r = slim(_read(args.file), args.query, args.budget, args.level, args.keep_examples)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(r.prompt)
+        if args.json:
+            print(json.dumps(r.to_dict(), indent=2, ensure_ascii=False))
+            return 0
+        if not args.out:
+            print(r.prompt)
+            print("-" * 40, file=sys.stderr)
+        print(f"tokens (est.): {r.tokens_before} -> {r.tokens_after} (-{r.saved_pct:.1f}%)"
+              + (f", budget {args.budget}" + (" (over: rewrite the instructions with the skill's AI step)" if r.tokens_after > args.budget * 1.05 else "") if args.budget else ""), file=sys.stderr)
+        if r.query:
+            print(f"question used for documents: {r.query[:100]}", file=sys.stderr)
+        for part in r.parts:
+            print(f"  {part['part']}: {part['before']} -> {part['after']}" + (f", {part['examples_removed']} example(s) removed" if part.get("examples_removed") else ""), file=sys.stderr)
+        print(f"instruction preservation check: {'PASS' if r.check['passed'] else 'FAIL ' + str(r.check['missing'])}", file=sys.stderr)
+        return 0 if r.check["passed"] else 2
+    if args.cmd == "context":
+        r = compress_context(_read(args.file), args.query, args.budget, args.ratio)
+        print(r.compressed)
+        print(f"tokens (est.): {r.tokens_before} -> {r.tokens_after} (-{r.saved_pct:.1f}%), kept {r.kept_sentences}/{r.total_sentences} sentences", file=sys.stderr)
+        return 0
+    if args.cmd == "tool-output":
+        t = _read(args.file)
+        out = slim_tool_output(t, args.max_items, args.max_lines)
+        print(out)
+        print(f"tokens (est.): {estimate_tokens(t)} -> {estimate_tokens(out)}", file=sys.stderr)
+        return 0
     if args.cmd == "scan":
         found = scan_project(args.folder)
         if args.json:

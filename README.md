@@ -24,6 +24,15 @@ Options: `--no-cli` (skill and agent only, nothing downloaded), `--no-mcp`, `--t
 
 Then start a new session in your AI tool and ask: "optimize the prompts in this project" or "audit this system prompt, advanced mode".
 
+## Biggest cuts: `slim`
+
+```bash
+promptslim slim prompt.txt --budget 150 --out slim.txt   # whole prompt to a token budget
+promptslim context doc.txt --query "the question" --budget 150
+promptslim tool-output build.log                          # JSON and logs
+```
+`slim` keeps every instruction (rewritten tersely, checked), keeps only the document sentences the question needs, the last chat turns, the important log lines, and 3 varied examples. Measured on a 1,292-token RAG prompt: 193 tokens, answer still present 95% of the time (`RESULTS.md`). In code: `compress_context(doc, question, budget)` in Python or `compressContext(doc, {query, budget})` in JS.
+
 ## How "no quality loss" is handled
 
 Checked, not promised:
@@ -32,4 +41,6 @@ Checked, not promised:
 
 Models are `provider:model`: `anthropic:`, `openai:`, `gemini:`, `mistral:`, `groq:`, `openrouter:`, `deepseek:`, `together:`, `ollama:` (local), `compat:` (any OpenAI-compatible server), `litellm:`, `mock`. Token counts use the provider's tokenizer when reachable; otherwise a built-in estimate tuned to OpenAI's o200k tokenizer (about 3% mean error).
 
-See `SETUP.md` (per-tool details), `RESULTS.md` (measured savings), `RESEARCH.md` (sources).
+Live check with your own key: `python bench/live_bench.py --model deepseek:deepseek-chat --n 30` compares answers and input+output tokens.
+
+See `SETUP.md` (per-tool details), `RESULTS.md` (measured savings), `RESEARCH.md` (sources), `CREDITS.md` (projects that shaped the methods).

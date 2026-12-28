@@ -16,6 +16,7 @@ data = {
     "cacheFacts": core.CACHE_FACTS,
     "cacheMinTokens": core.CACHE_MIN_TOKENS,
     "dynamic": core._DYNAMIC,
+    "terseSubs": core._TERSE_SUBS,
 }
 out = os.path.join(HERE, "..", "js", "src", "rules-data.js")
 with open(out, "w") as fh:

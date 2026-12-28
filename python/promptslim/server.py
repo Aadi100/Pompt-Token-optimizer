@@ -4,6 +4,8 @@ POST /count     {"text", "model"?}
 POST /optimize  {"text", "level"?: "safe"|"aggressive", "llm"?: "provider:model"}
 POST /check     {"original", "optimized"}
 POST /scan      {"folder"}
+POST /slim      {"text", "budget"?, "query"?, "level"?}
+POST /context   {"text", "query"?, "budget"?, "ratio"?}
 POST /analyze   {"text", "provider"?, "calls_per_day"?, "price_in"?, "price_out"?}
 POST /guard     {"original", "optimized", "cases": [...], "model", "judge"?, "tolerance"?}
 POST /auto      {"text", "cases"?: [...], "model"?, "judge"?, "use_llm"?}
@@ -40,6 +42,11 @@ def handle(path: str, body: dict) -> dict:
             res.tokens_after = core.estimate_tokens(res.optimized)
             res.check = core.check_preservation(body["text"], res.optimized).to_dict()
         return res.to_dict()
+    if path == "/slim":
+        return core.slim(body["text"], body.get("query", ""), body.get("budget"), body.get("level", "max"),
+                         body.get("keep_examples", 3)).to_dict()
+    if path == "/context":
+        return core.compress_context(body["text"], body.get("query", ""), body.get("budget"), body.get("ratio")).to_dict()
     if path == "/scan":
         from dataclasses import asdict
 

@@ -6,9 +6,13 @@ from .core import (
     estimate_tokens,
     optimize,
     render_report,
+    slim,
+    compress_context,
+    compress_history,
+    slim_tool_output,
 )
 
-__all__ = ["__version__", "analyze", "check_preservation", "estimate_tokens", "optimize", "render_report"]
+__all__ = ["__version__", "analyze", "check_preservation", "estimate_tokens", "optimize", "render_report", "slim", "compress_context", "compress_history", "slim_tool_output"]
 
 
 def __getattr__(name):  # lazy: guard/providers pull optional SDKs

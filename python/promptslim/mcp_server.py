@@ -49,6 +49,17 @@ def build():
         return res.to_dict()
 
     @srv.tool()
+    def slim_prompt(text: str, budget: int = 0, query: str = "", level: str = "max", keep_examples: int = 3) -> dict:
+        """Shrink a whole prompt toward a token budget: instructions get a telegraphic rewrite, <documents>/<context> keep only the sentences the question needs, <history> keeps recent turns, <tool_output>/<logs> are filtered, few-shot examples cut to keep_examples. Returns the prompt, token counts per part and the instruction preservation check."""
+        r = core.slim(text, query, budget or None, level, keep_examples)
+        return r.to_dict()
+
+    @srv.tool()
+    def compress_context(text: str, query: str = "", budget: int = 0, ratio: float = 0.0) -> dict:
+        """Keep only the sentences of a document, search results or notes that the question needs (or the most informative ones without a question), up to budget tokens or ratio of the original."""
+        return core.compress_context(text, query, budget or None, ratio or None).to_dict()
+
+    @srv.tool()
     def scan_project(folder: str = ".", top: int = 30) -> dict:
         """Find the prompts in a project (instruction files like CLAUDE.md/AGENTS.md, prompt and template files, prompt strings in Python/JS/TS code) and rank them by size, with the safe saving and main levers for each."""
         from dataclasses import asdict

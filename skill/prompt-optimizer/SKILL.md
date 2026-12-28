@@ -3,7 +3,7 @@ name: prompt-optimizer
 description: Cuts the tokens a prompt, system prompt, agent setup or conversation uses while keeping output quality, and proves it with before/after token counts and a quality check. Use when the user asks to optimize, compress, shorten, slim down or make a prompt cheaper or faster, reduce token usage or API cost, audit a system prompt, or check that a shorter prompt still works. Basic mode rewrites one prompt; advanced mode audits a whole setup (caching layout, output length, reasoning verbosity, examples, context, model choice) and A/B tests the result. Works with any model or provider.
 license: MIT
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
   author: promptslim
 ---
 
@@ -13,14 +13,17 @@ Goal: fewest tokens for the same result. Quality is the constraint, tokens are t
 
 Pick the mode:
 - **Basic** (default): one prompt, quick rewrite, before/after counts.
+- **Max**: the user wants the biggest cut ("as few tokens as possible", a target like 1000 -> 150, a token budget), or the prompt carries documents, search results, chat history or tool output.
 - **Advanced**: the user says advanced/audit/full report, or gives a system prompt for an app, an agent setup, a long prompt (over ~1,500 tokens), or asks about cost at volume.
 
-`scripts/promptslim.py` (Python 3, no dependencies) does counting, safe rewrites, the preservation check and the analysis. Use it when you can run code; otherwise do the same steps by hand.
+`scripts/promptslim.py` (Python 3, no dependencies) does counting, rewrites, context compression, the preservation check and the analysis. Use it when you can run code; otherwise do the same steps by hand.
+
+Where the cuts come from (measured, see [references/techniques.md](references/techniques.md)): documents/context 85-90% (question-aware selection keeps the answer ~96% of the time), chat history and tool output 60-90%, instructions 40-60% (AI rewrite in telegraphic style), output 30-60% (terse-output line). A 1,000-token prompt reaches ~150 only when most of it is context; pure instructions bottom out near half.
 
 ## Basic mode
 
 1. **Count.** `python3 scripts/promptslim.py count prompt.txt`. The estimate is tuned to OpenAI's o200k tokenizer (about 3% off on English); other models' tokenizers differ, so call it an estimate unless you used the target model's own counter.
-2. **Safe pass.** `python3 scripts/promptslim.py optimize prompt.txt --level safe --diff` removes filler, wordy phrases, repeats. `--level aggressive` also drops intensifiers, bold markers, rules and minifies JSON examples.
+2. **Safe pass.** `python3 scripts/promptslim.py optimize prompt.txt --level safe --diff` removes filler, wordy phrases, repeats. `--level aggressive` also drops intensifiers, bold markers, rules and minifies JSON examples; `--level max` also writes instructions telegraphically (imperatives, no articles).
 3. **Your rewrite.** Then compress further yourself, following [Compression rules](#compression-rules).
 4. **Check.** Save your version and run `python3 scripts/promptslim.py check original.txt optimized.txt`. Any `missing` item is a failure: put it back. Read each warning and fix real losses.
 5. **Answer** in this shape:
@@ -28,6 +31,21 @@ Pick the mode:
    - `Tokens: 412 -> 236 (-43%, estimate)`
    - 2-5 bullets: what was cut and why it's safe
    - anything you were unsure about, phrased as a question
+
+## Max mode
+
+1. **Split the prompt into parts**: instructions, examples, documents/context, chat history, tool output, the question. Wrap context in `<documents>`, history in `<history>`, tool output in `<tool_output>` if it isn't tagged yet.
+2. **Script pass.** `python3 scripts/promptslim.py slim prompt.txt --budget 150 --query "the question" --out slim.txt`. It rewrites instructions at `max` level, keeps only the document sentences the question needs, keeps the last 2 chat turns plus relevant older lines, filters tool output, and cuts few-shot examples to 3 (different labels first). It prints tokens per part. Without a fixed question (a template with `{question}`), use `--budget` only for instructions and leave documents to be compressed per request in code (`compress_context(doc, question, budget)`).
+3. **Your telegraphic rewrite of the instructions** (the part the script can't shrink much): apply the [Compression rules](#compression-rules) plus:
+   - fragments are fine: `Refund: within 30 days of purchase; link <url>.`
+   - drop articles, "you should/must", "please", "make sure", "in order to"; use imperative verbs
+   - settings as `key: value`; rules as one-line bullets; merge every rule that says the same thing
+   - one role line or none; no explanations of why unless they change behavior
+   - keep every "not/never/only/unless/except", every number, placeholder, URL, quoted string, code block and label
+   Target: 40-60% fewer tokens on hand-written instructions.
+4. **Check**: `check original.txt slim.txt`. Fix every `missing`; read every warning (names the words that vanished).
+5. **Optional output cut** (offer it; it changes how answers look): add one line to the prompt, e.g. `Answer tersely: no preamble, no restating the question, fragments OK; keep code, numbers and warnings intact.` Typical output saving 30-60%; verify with the A/B guard, never on safety warnings or multi-step instructions the reader must follow.
+6. **Answer** with the slim prompt, tokens per part before/after, and what to A/B test.
 
 ## Compression rules
 
