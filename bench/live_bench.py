@@ -3,7 +3,7 @@
 Sends the same SQuAD questions three ways and compares answers and tokens:
   original  - the full RAG prompt (instructions + ~1,000 tokens of documents)
   slim      - promptslim `slim` to a budget, with the telegraphic instruction rewrite
-  slim+terse- slim plus one terse-output line (cuts answer length too)
+  slim+short / slim+terse - slim plus one answer-style line at the end (cuts output tokens)
 
 Accuracy = the model's answer contains a gold answer (SQuAD normalisation).
 Token counts come from the provider's own usage numbers.
@@ -12,7 +12,7 @@ Usage (pick any provider promptslim supports):
   export DEEPSEEK_API_KEY=...            # or ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY
   python bench/live_bench.py --model deepseek:deepseek-chat --n 30 --budget 200
   python bench/live_bench.py --model mock --n 5   # dry run, no key, no cost
-Cost: about n x 3 calls; with --n 30 and a cheap model this is a few cents.
+Cost: about n x 4 calls; with --n 30 and a cheap model this is a few cents.
 """
 import argparse
 import json
@@ -22,13 +22,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "bench"))
-from promptslim.core import slim  # noqa: E402
+from promptslim.core import ANSWER_STYLES, slim  # noqa: E402
 from promptslim.providers import get_provider  # noqa: E402
 from rag_bench import has_answer  # noqa: E402
 
 ORIGINAL = (ROOT / "examples" / "rag_answer.txt").read_text()
 REWRITE = (ROOT / "examples" / "rewrites_max" / "rag_answer.txt").read_text()
-TERSE = "\nAnswer tersely: no preamble, no restating the question, fragments OK; keep numbers, citations and warnings intact.\n"
 
 
 def fill(t, r):
@@ -37,7 +36,9 @@ def fill(t, r):
 
 def variants(r, budget):
     slim_p = slim(fill(REWRITE, r), query=r["question"], budget=budget).prompt
-    return {"original": fill(ORIGINAL, r), "slim": slim_p, "slim+terse": slim_p + TERSE}
+    return {"original": fill(ORIGINAL, r), "slim": slim_p,
+            "slim+short": slim_p.rstrip() + "\n" + ANSWER_STYLES["short"] + "\n",
+            "slim+terse": slim_p.rstrip() + "\n" + ANSWER_STYLES["terse"] + "\n"}
 
 
 def main():
@@ -45,13 +46,13 @@ def main():
     ap.add_argument("--model", default="mock", help="provider:model, e.g. deepseek:deepseek-chat")
     ap.add_argument("--data", default=str(ROOT / "bench" / "data" / "squad_rag_sample.jsonl"))
     ap.add_argument("--n", type=int, default=20)
-    ap.add_argument("--budget", type=int, default=200)
+    ap.add_argument("--budget", type=int, default=250)
     ap.add_argument("--max-tokens", type=int, default=600)
     ap.add_argument("--out", help="write every answer to this JSONL file")
     a = ap.parse_args()
     rows = [json.loads(l) for l in open(a.data, encoding="utf-8")][: a.n]
     prov = get_provider(a.model)
-    stats = {k: {"in": 0, "out": 0, "ok": 0, "ok_unanswerable": 0} for k in ("original", "slim", "slim+terse")}
+    stats = {k: {"in": 0, "out": 0, "ok": 0} for k in ("original", "slim", "slim+short", "slim+terse")}
     log = open(a.out, "w", encoding="utf-8") if a.out else None
     for i, r in enumerate(rows, 1):
         for name, prompt in variants(r, a.budget).items():

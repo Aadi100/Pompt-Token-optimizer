@@ -7,6 +7,11 @@ Ordered by typical saving. "Measured" means a published experiment reported the 
 | Prompt caching with stable prefix | Input cost of the repeated part, every call | Provider docs. Anthropic: cache reads 0.1x input (0.05x on Claude Opus 5.5 / Sonnet 5.5), writes 1.25x (5 min) or 2x (1 h), 512-token minimum on current models. OpenAI: automatic, 1,024-token minimum, cached input up to 90-95% cheaper. Gemini 2.5: implicit caching, 75% discount, 1,024/2,048-token minimum. | None for quality. Any change early in the prompt breaks the cache after it. |
 | Specify output length and format | Output tokens (often 4-5x the price of input) | Price lists, e.g. Claude Opus 5.5 $4 in / $20 out per 1M tokens | Too tight a limit can drop needed detail; test. Don't use max_tokens to shorten: it truncates. |
 | Short or hidden reasoning | Output tokens | Measured: Chain of Draft (arXiv 2502.18600) used as little as 7.6% of chain-of-thought tokens with matching or better accuracy on its benchmarks (best case). | Hard multi-step tasks may need more reasoning; use the model's reasoning/effort setting and test. |
+| Stop early once the question is covered (default; budget is a ceiling) | ~88% of documents | Measured here, held-out: 1,093 -> 133 tokens, answer kept 98%; filling the same 250-token budget kept 99% at 238 tokens. Idea from ECoRAG's "add evidence until sufficient" and Trimwise's limit-as-ceiling. | Multi-hop questions: use `--fill` or a bigger budget. |
+| Keep headings and doc labels with kept sentences | citations | Measured here: answer still under its right `[doc N]` / `Source N:` / `<doc id>` label 95-98%, vs 44-60% without (v0.7). From Trimwise. | - |
+| Uniform JSON arrays as header + rows | 24-26% beyond minified JSON | Measured here on GitHub search API output and TOON's benchmark data; TOON reports same retrieval accuracy as JSON. | Deep or irregular JSON stays JSON (chosen by token count). |
+| Code outline | 55-72% of code | Measured here on promptslim's own Python and JS. DevProjex reports ~3x on pure code. | Bodies the question mentions stay whole. |
+| Answer-style line at the end | output tokens | CAVEWOMAN (EMNLP 2026, 9 models): output compression 1.7x cheaper on average (up to 3x); compressing the question raised cost up to 96%. | Best level differs per model: live-test. |
 | Question-aware context selection (promptslim `slim`/`context`) | 85-90% of documents, search results, notes | Measured here, no API key: 100 held-out SQuAD 2.0 questions, each hidden in ~1,100 tokens of same-article paragraphs; cut to ~141 tokens (87%) the answer stayed in the context 96% of the time (first-N truncation: 18%, random sentences: 27%). Idea from LongLLMLingua's question-aware coarse ranking, done with BM25. | A question needs facts outside the kept sentences (multi-hop): raise the budget. |
 | Whole prompt to a budget (instructions + documents) | ~85% | Measured here: RAG prompt 1,292 -> 193 tokens with the AI instruction rewrite, answer kept 95%; instructions passed the preservation check. | Instructions alone can't go much below half without losing rules. |
 | Telegraphic instructions (max level / AI rewrite) | 20-25% by rules, 40-60% with AI rewrite | Measured here on 5 sample prompts (o200k tokens): rules 1,042 -> 827, AI rewrite -> 502 (-52%), all passing the preservation check. Style from caveman's "full" mode (drop articles, fragments). | Not A/B tested live yet; run bench/live_bench.py. |
@@ -35,6 +40,10 @@ Warning from controlled studies: blind truncation of instructions backfires. A p
 - Anthropic prompt caching: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 - OpenAI prompt caching: https://developers.openai.com/api/docs/guides/prompt-caching
 - Gemini implicit caching: https://developers.googleblog.com/en/gemini-2-5-models-now-support-implicit-caching/
+- CAVEWOMAN (EMNLP 2026): https://aclanthology.org/2026.emnlp-main.1235/
+- TOON: https://github.com/toon-format/toon
+- Trimwise: https://github.com/tenwritehq/trimwise
+- ECoRAG (ACL 2025 Findings): https://aclanthology.org/2025.findings-acl.1365/
 - caveman (MIT): https://github.com/JuliusBrussee/caveman
 - rtk: https://github.com/rtk-ai/rtk
 - Selective Context: https://arxiv.org/abs/2310.06201

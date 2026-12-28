@@ -3,7 +3,7 @@ name: prompt-optimizer
 description: Cuts the tokens a prompt, system prompt, agent setup or conversation uses while keeping output quality, and proves it with before/after token counts and a quality check. Use when the user asks to optimize, compress, shorten, slim down or make a prompt cheaper or faster, reduce token usage or API cost, audit a system prompt, or check that a shorter prompt still works. Basic mode rewrites one prompt; advanced mode audits a whole setup (caching layout, output length, reasoning verbosity, examples, context, model choice) and A/B tests the result. Works with any model or provider.
 license: MIT
 metadata:
-  version: "0.7.0"
+  version: "0.8.0"
   author: promptslim
 ---
 
@@ -34,18 +34,29 @@ Where the cuts come from (measured, see [references/techniques.md](references/te
 
 ## Max mode
 
-1. **Split the prompt into parts**: instructions, examples, documents/context, chat history, tool output, the question. Wrap context in `<documents>`, history in `<history>`, tool output in `<tool_output>` if it isn't tagged yet.
-2. **Script pass.** `python3 scripts/promptslim.py slim prompt.txt --budget 150 --query "the question" --out slim.txt`. It rewrites instructions at `max` level, keeps only the document sentences the question needs, keeps the last 2 chat turns plus relevant older lines, filters tool output, and cuts few-shot examples to 3 (different labels first). It prints tokens per part. Without a fixed question (a template with `{question}`), use `--budget` only for instructions and leave documents to be compressed per request in code (`compress_context(doc, question, budget)`).
+1. **Split the prompt into parts**: instructions, examples, documents/context, chat history, tool output, code, the question. Wrap them in `<documents>`, `<history>`, `<tool_output>`, `<code>` if they aren't tagged yet.
+2. **Script pass.** `python3 scripts/promptslim.py slim prompt.txt --budget 250 --out slim.txt` (add `--query "..."` if the question isn't on a `Question:` line). The budget is a ceiling: it stops early once the question is covered (`--fill` uses all of it). What it does:
+   - instructions: `max` rewrite, checked rule by rule; falls back to a safer level if a rule would be lost
+   - the question: kept word for word (shortening the question makes models answer longer and worse)
+   - documents: only the sentences the question needs, with their headings and doc labels (`[doc 2]`, `Source 3:`, `<doc id=..>`) so citations stay right
+   - history: last 2 turns word for word, repeats and superseded tool results dropped, older turns trimmed
+   - tool output: empty JSON fields dropped, uniform arrays as one header + rows, similar log lines folded (first and last kept), errors kept
+   - code: an outline (signatures, docstrings) unless a body mentions the question's words
+   - examples: 3 kept, different labels first
+   For a template with `{question}`, call `compress_context(doc, question, budget)` (Python) or `compressContext(doc, {query, budget})` (JS) per request in code instead.
 3. **Your telegraphic rewrite of the instructions** (the part the script can't shrink much): apply the [Compression rules](#compression-rules) plus:
    - fragments are fine: `Refund: within 30 days of purchase; link <url>.`
    - drop articles, "you should/must", "please", "make sure", "in order to"; use imperative verbs
    - settings as `key: value`; rules as one-line bullets; merge every rule that says the same thing
    - one role line or none; no explanations of why unless they change behavior
    - keep every "not/never/only/unless/except", every number, placeholder, URL, quoted string, code block and label
+   - never shorten the user's question or paraphrase documents (paraphrase can swap facts); select, don't rewrite
    Target: 40-60% fewer tokens on hand-written instructions.
 4. **Check**: `check original.txt slim.txt`. Fix every `missing`; read every warning (names the words that vanished).
-5. **Optional output cut** (offer it; it changes how answers look): add one line to the prompt, e.g. `Answer tersely: no preamble, no restating the question, fragments OK; keep code, numbers and warnings intact.` Typical output saving 30-60%; verify with the A/B guard, never on safety warnings or multi-step instructions the reader must follow.
+5. **Output side** (often the bigger cost: output tokens are priced several times input). Offer `--answer short|terse|keywords`, which adds one line at the very end (after the question, so cached prefixes still match). Also remove "think step by step / show your reasoning" when the reader only needs the answer, and state the exact length or format. The best level differs by model, so say "run `bench/live_bench.py` (or the A/B guard) before using terse or keywords in production"; never use them for safety warnings or step-by-step instructions a person must follow.
 6. **Answer** with the slim prompt, tokens per part before/after, and what to A/B test.
+
+Other commands: `tool-output file.json` (JSON/logs), `outline file.py --query "..."` (code), `context doc.txt --query "..." --budget 150` (one document).
 
 ## Compression rules
 

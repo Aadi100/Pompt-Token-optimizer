@@ -49,15 +49,28 @@ def build():
         return res.to_dict()
 
     @srv.tool()
-    def slim_prompt(text: str, budget: int = 0, query: str = "", level: str = "max", keep_examples: int = 3) -> dict:
-        """Shrink a whole prompt toward a token budget: instructions get a telegraphic rewrite, <documents>/<context> keep only the sentences the question needs, <history> keeps recent turns, <tool_output>/<logs> are filtered, few-shot examples cut to keep_examples. Returns the prompt, token counts per part and the instruction preservation check."""
-        r = core.slim(text, query, budget or None, level, keep_examples)
+    def slim_prompt(text: str, budget: int = 0, query: str = "", level: str = "max", keep_examples: int = 3,
+                    answer: str = "", fill: bool = False) -> dict:
+        """Shrink a whole prompt toward a token budget (a ceiling: it stops early once the question is covered unless fill=true). Instructions get a telegraphic rewrite checked rule by rule (falls back to a safer level if a rule would be lost), the question stays word for word, <documents>/<context> keep only the sentences the question needs with their headings and doc labels, <history> keeps recent turns and drops repeats, <tool_output>/<logs> are filtered, <code>/<file> become outlines when over budget, few-shot examples cut to keep_examples. answer="short"|"terse"|"keywords" adds one line at the end that shortens answers. Returns the prompt, tokens per part and the preservation check."""
+        r = core.slim(text, query, budget or None, level, keep_examples, auto=0.0 if fill else 0.4, answer=answer)
         return r.to_dict()
 
     @srv.tool()
-    def compress_context(text: str, query: str = "", budget: int = 0, ratio: float = 0.0) -> dict:
-        """Keep only the sentences of a document, search results or notes that the question needs (or the most informative ones without a question), up to budget tokens or ratio of the original."""
-        return core.compress_context(text, query, budget or None, ratio or None).to_dict()
+    def compress_context(text: str, query: str = "", budget: int = 0, ratio: float = 0.0, fill: bool = False) -> dict:
+        """Keep only the sentences of a document, search results or notes that the question needs (or the most informative ones without a question), up to budget tokens or ratio of the original. Headings and doc labels like [doc 2] stay with their sentences."""
+        return core.compress_context(text, query, budget or None, ratio or None, auto=0.0 if fill else 0.4).to_dict()
+
+    @srv.tool()
+    def slim_tool_output(text: str, max_items: int = 20, max_lines: int = 60, format: str = "auto") -> dict:
+        """Shrink JSON, logs or command output before it goes into a prompt: drop empty JSON fields, cap long arrays, write uniform arrays as a header plus rows when smaller (format="json" keeps minified JSON), fold runs of similar log lines keeping the first and last, keep errors."""
+        out = core.slim_tool_output(text, max_items, max_lines, fmt=format)
+        return {"text": out, "tokens_before": core.estimate_tokens(text), "tokens_after": core.estimate_tokens(out)}
+
+    @srv.tool()
+    def outline_code(code: str, query: str = "") -> dict:
+        """Code as an outline: imports, classes, signatures and docstring first lines; function bodies become "..." unless they mention a query term."""
+        out = core.code_outline(code, query)
+        return {"text": out, "tokens_before": core.estimate_tokens(code), "tokens_after": core.estimate_tokens(out)}
 
     @srv.tool()
     def scan_project(folder: str = ".", top: int = 30) -> dict:

@@ -4,8 +4,10 @@ POST /count     {"text", "model"?}
 POST /optimize  {"text", "level"?: "safe"|"aggressive", "llm"?: "provider:model"}
 POST /check     {"original", "optimized"}
 POST /scan      {"folder"}
-POST /slim      {"text", "budget"?, "query"?, "level"?}
-POST /context   {"text", "query"?, "budget"?, "ratio"?}
+POST /slim      {"text", "budget"?, "query"?, "level"?, "answer"?, "fill"?}
+POST /context   {"text", "query"?, "budget"?, "ratio"?, "fill"?}
+POST /tool-output {"text", "max_items"?, "max_lines"?, "format"?}
+POST /outline   {"text", "query"?}
 POST /analyze   {"text", "provider"?, "calls_per_day"?, "price_in"?, "price_out"?}
 POST /guard     {"original", "optimized", "cases": [...], "model", "judge"?, "tolerance"?}
 POST /auto      {"text", "cases"?: [...], "model"?, "judge"?, "use_llm"?}
@@ -44,9 +46,17 @@ def handle(path: str, body: dict) -> dict:
         return res.to_dict()
     if path == "/slim":
         return core.slim(body["text"], body.get("query", ""), body.get("budget"), body.get("level", "max"),
-                         body.get("keep_examples", 3)).to_dict()
+                         body.get("keep_examples", 3), auto=0.0 if body.get("fill") else 0.4,
+                         answer=body.get("answer", "")).to_dict()
     if path == "/context":
-        return core.compress_context(body["text"], body.get("query", ""), body.get("budget"), body.get("ratio")).to_dict()
+        return core.compress_context(body["text"], body.get("query", ""), body.get("budget"), body.get("ratio"),
+                                     auto=0.0 if body.get("fill") else 0.4).to_dict()
+    if path == "/tool-output":
+        out = core.slim_tool_output(body["text"], body.get("max_items", 20), body.get("max_lines", 60), fmt=body.get("format", "auto"))
+        return {"text": out, "tokens_before": core.estimate_tokens(body["text"]), "tokens_after": core.estimate_tokens(out)}
+    if path == "/outline":
+        out = core.code_outline(body["text"], body.get("query", ""))
+        return {"text": out, "tokens_before": core.estimate_tokens(body["text"]), "tokens_after": core.estimate_tokens(out)}
     if path == "/scan":
         from dataclasses import asdict
 

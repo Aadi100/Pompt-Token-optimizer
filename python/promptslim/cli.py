@@ -40,7 +40,8 @@ def main(argv=None) -> int:
 
     for name, hlp in (("slim", "shrink a whole prompt toward a token budget"),
                       ("context", "keep only the sentences of a document that a question needs"),
-                      ("tool-output", "shrink JSON, logs or command output before it goes into a prompt")):
+                      ("tool-output", "shrink JSON, logs or command output before it goes into a prompt"),
+                      ("outline", "code as signatures and docstrings; bodies kept only where they match --query")):
         x = sub.add_parser(name, help=hlp, add_help=False)
         x.add_argument("rest", nargs=argparse.REMAINDER)
 
@@ -86,7 +87,7 @@ def main(argv=None) -> int:
 
     args = p.parse_args(argv)
 
-    if args.cmd in ("slim", "context", "tool-output"):
+    if args.cmd in ("slim", "context", "tool-output", "outline"):
         return core.main([args.cmd] + args.rest)
 
     if args.cmd == "scan":

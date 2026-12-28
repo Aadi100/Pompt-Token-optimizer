@@ -26,7 +26,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 # ---------------------------------------------------------------------------
 # Token estimation
@@ -1050,6 +1050,7 @@ def compress_context(
     ratio: Optional[float] = None,
     counter: Callable[[str], int] = estimate_tokens,
     keep_order: bool = True,
+    auto: float = 0.4,
 ) -> ContextResult:
     """Shrink documents, retrieved passages or notes to the sentences that matter.
 
@@ -1058,6 +1059,10 @@ def compress_context(
     Without one, by information: rare terms, numbers and names, minus repetition.
     Keeps sentences until `budget` tokens (or `ratio` of the original) and returns
     them in original order. Code blocks and tables are kept whole when chosen.
+    Headings and document labels are re-emitted above the sentences they cover.
+    `auto` (default 0.4; 0 turns it off) stops early once the question's terms are
+    covered and the next sentence scores below that share of the best one, so
+    `budget` is a ceiling, not a target. Only used when there is a query.
     """
     import math as _m
 
@@ -1068,13 +1073,39 @@ def compress_context(
         return ContextResult(text, before, before, 0, 0)
 
     # Units: paragraphs -> sentences; fenced code and table rows stay whole.
+    # Anchors: a paragraph's heading or document label ("## Pricing", "[doc 3]",
+    # "Source 2:", "<doc id=2>") is not a unit; it is re-emitted before any kept
+    # sentence it covers, so citations and section context survive.
     paras = re.split(r"\n\s*\n", text.strip())
     units: List[Tuple[int, int, str]] = []  # (para index, sentence index, text)
+    anchor_of: Dict[int, str] = {}  # para index -> anchor text ("" = none)
+    anchor_terms: Dict[int, List[str]] = {}
+    current_anchor = ""
     for pi, par in enumerate(paras):
+        lines = par.split("\n")
+        own = ""
+        if lines and _ANCHOR_LINE.match(lines[0]) and len(lines[0].split()) <= 15 and (len(lines) > 1 or _ANCHOR_LABEL.match(lines[0])):
+            own = lines[0].strip()
+            lines = lines[1:]
+        elif lines:
+            m = _ANCHOR_INLINE.match(lines[0])
+            if m and len(lines[0]) > len(m.group(0)) + 10:
+                own = m.group(0).strip()
+                lines[0] = lines[0][m.end():]
+        while lines and re.match(r"^\s*</[\w-]+>\s*$", lines[-1]):
+            lines = lines[:-1]  # closing tags are re-added when emitting
+        if own:
+            current_anchor = own
+        elif re.match(r"^\s*<[\w-]+", current_anchor or "") and re.search(r"</[\w-]+>\s*$", paras[pi - 1] if pi else ""):
+            current_anchor = ""  # the tagged document ended in the previous paragraph
+        anchor_of[pi] = current_anchor
+        anchor_terms[pi] = _terms(current_anchor)
+        if not lines:
+            continue
+        par = "\n".join(lines)
         if _FENCE.search(par) or re.search(r"(?m)^\s*\|.*\|\s*$", par):
             units.append((pi, 0, par))
             continue
-        lines = par.split("\n")
         si = 0
         for line in lines:
             parts = _split_sentences(line) if len(line) > 80 else [line]
@@ -1106,7 +1137,7 @@ def compress_context(
     # Paragraph-level relevance (coarse stage): how much of the query each paragraph covers.
     para_terms: Dict[int, set] = {}
     for (pi, _, _), t in zip(units, toks):
-        para_terms.setdefault(pi, set()).update(t)
+        para_terms.setdefault(pi, set(anchor_terms.get(pi, ()))).update(t)
     para_score = {}
     for pi, ts in para_terms.items():
         para_score[pi] = sum(idf.get(w, 0) for w in qset & ts) if qset else 0.0
@@ -1140,19 +1171,34 @@ def compress_context(
             if nb:
                 scores[i] += 0.25 * max(nb)
     cost = [counter(u[2]) + 1 for u in units]
+    anchor_cost = {a: counter(a) + 1 for a in set(anchor_of.values()) if a}
     order = sorted(range(n), key=lambda i: (-scores[i], i))
     chosen: List[int] = []
     used = 0
     kept_terms: List[set] = []
+    paid: set = set()
+    covered: set = set()
+    q_weight = sum(idf.get(w, 0) for w in qset) or 1.0
+    top = scores[order[0]] if order else 0.0
     for i in order:
-        if used + cost[i] > budget:
+        a = anchor_of.get(units[i][0], "")
+        extra = anchor_cost.get(a, 0) if a and a not in paid else 0
+        if used + cost[i] + extra > budget:
             continue
         t = set(toks[i])
         if t and any(len(t & k) / len(t) > 0.85 for k in kept_terms):
             continue  # near-duplicate of something already kept
+        if auto and len(chosen) >= 2 and qset:
+            # Adaptive stop: the question's terms are covered and the rest scores low.
+            cov = sum(idf.get(w, 0) for w in covered & qset) / q_weight
+            if cov >= 0.8 and scores[i] < auto * top:
+                break
         chosen.append(i)
-        used += cost[i]
+        used += cost[i] + extra
+        if extra:
+            paid.add(a)
         kept_terms.append(t)
+        covered |= t | set(anchor_terms.get(units[i][0], ()))
         if used >= budget:
             break
     if not chosen:  # budget smaller than any sentence: hard-cut the best one
@@ -1166,17 +1212,49 @@ def compress_context(
         return ContextResult(" ".join(cut), before, counter(" ".join(cut)), 1, n)
     if keep_order:
         chosen.sort()
-    out_paras: List[List[str]] = []
+    out_lines: List[str] = []
+    cur: List[str] = []
     last_pi = None
+    last_anchor = ""
+    open_tag = ""
+
+    def flush():
+        if cur:
+            out_lines.append(" ".join(cur))
+            cur.clear()
+
     for i in chosen:
         pi = units[i][0]
+        a = anchor_of.get(pi, "")
         if pi != last_pi:
-            out_paras.append([])
+            flush()
+            if a != last_anchor:
+                if open_tag:
+                    out_lines.append(f"</{open_tag}>")
+                    open_tag = ""
+                if a:
+                    out_lines.append(a)
+                    m = re.match(r"^\s*<([\w-]+)", a)
+                    open_tag = m.group(1) if m and not a.rstrip().endswith("/>") else ""
+                last_anchor = a
             last_pi = pi
-        out_paras[-1].append(units[i][2])
-    compressed = "\n".join(" ".join(p) for p in out_paras)
+        cur.append(units[i][2])
+    flush()
+    if open_tag:
+        out_lines.append(f"</{open_tag}>")
+    compressed = "\n".join(out_lines)
     return ContextResult(compressed, before, counter(compressed), len(chosen), n)
 
+
+_LABEL_BODY = (
+    r"\[[^\]\n]{1,40}\]\s*:?[^.!?\n]{0,60}|<[A-Za-z][\w-]*(?:\s[^>\n]*)?>"
+    r"|(?:doc(?:ument)?|source|passage|article|chunk|result|context|reference|snippet)\s*#?\s*\d+\b[^.!?\n]{0,60}"
+)
+_ANCHOR_LABEL = re.compile(r"^\s*(?:" + _LABEL_BODY + r")\s*$", re.I)
+_ANCHOR_LINE = re.compile(r"^\s*(?:#{1,6}\s+\S.*|[A-Z][^.!?\n]{0,70}:|" + _LABEL_BODY + r")\s*$", re.I)
+_ANCHOR_INLINE = re.compile(
+    r"^\s*(?:\[[^\]\n]{1,30}\]|(?:doc(?:ument)?|source|passage|chunk|result)\s*#?\s*\d+\s*[:.)\]-])\s*", re.I
+)
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -1192,30 +1270,146 @@ def _prune_json(obj, max_items: int):
     return obj
 
 
-def slim_tool_output(text: str, max_items: int = 20, max_lines: int = 60) -> str:
+def _scalar(v) -> str:
+    if isinstance(v, _ListCell):
+        return json.dumps("|".join(_scalar(z) for z in v), ensure_ascii=False) if not v or any(
+            "|" in str(z) for z in v) else "|".join(_scalar(z) for z in v)
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return json.dumps(v)
+    s = str(v)
+    if s == "" or re.search(r'[,\n"]|^\s|\s$|^(?:true|false|null|-?\d[\d.eE+-]*)$', s):
+        return json.dumps(s, ensure_ascii=False)
+    return s
+
+
+def _flat_row(x: dict):
+    """One level of nested objects becomes dotted columns ("owner.login"); None if deeper."""
+    out = {}
+    for k, y in x.items():
+        if isinstance(y, dict):
+            for k2, z in y.items():
+                if isinstance(z, (dict, list)):
+                    return None
+                out[f"{k}.{k2}"] = z
+        elif isinstance(y, list):
+            if any(isinstance(z, (dict, list)) for z in y):
+                return None
+            out[k] = _ListCell(y)
+        else:
+            out[k] = y
+    return out
+
+
+class _ListCell(list):
+    """A short list of scalars inside a table cell, written as a|b|c."""
+
+
+def _table_cols(v):
+    """Columns for a table form of list v, or None. Rows may miss a few columns
+    (empty JSON fields were dropped); a missing cell is written as nothing."""
+    if not (isinstance(v, list) and len(v) >= 2 and all(isinstance(x, dict) and x for x in v)):
+        return None
+    rows = [_flat_row(x) for x in v]
+    if any(r is None for r in rows):
+        return None
+    cols: List[str] = []
+    for r in rows:
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+    if any(len(r) < 0.8 * len(cols) for r in rows):
+        return None
+    return cols, rows
+
+
+def _is_table(v) -> bool:
+    return _table_cols(v) is not None
+
+
+def _encode_compact(v, key: str = "", indent: int = 0) -> List[str]:
+    """JSON as indented key: value lines, with uniform arrays of flat objects as
+    one header plus one comma-separated row each (idea from TOON, own format)."""
+    pad = "  " * indent
+    head = f"{pad}{key}" if key else pad
+    more = v[-1] if isinstance(v, list) and v and isinstance(v[-1], str) and v[-1].startswith("...(+") else None
+    if more is not None and _is_table(v[:-1]):
+        return _encode_compact(v[:-1], key, indent) + [pad + "  " + more]
+    tc = _table_cols(v)
+    if tc:
+        cols, rows = tc
+        return [f"{head}[{len(v)}]{{{','.join(cols)}}}:"] + [
+            pad + "  " + ",".join(_scalar(r[c]) if c in r else "" for c in cols) for r in rows]
+    if isinstance(v, list) and all(not isinstance(x, (dict, list)) for x in v):
+        return [f"{head}[{len(v)}]: " + ",".join(_scalar(x) for x in v)]
+    if isinstance(v, dict):
+        lines = [f"{head}:"] if key else []
+        for k, x in v.items():
+            if isinstance(x, (dict, list)):
+                lines += _encode_compact(x, str(k), indent + (1 if key else 0))
+            else:
+                lines.append(f"{pad}{'  ' if key else ''}{k}: {_scalar(x)}")
+        return lines
+    if isinstance(v, list):
+        lines = [f"{head}[{len(v)}]:"] if key else [f"[{len(v)}]:"]
+        for x in v:
+            sub = _encode_compact(x, "", indent + 2) if isinstance(x, (dict, list)) else [_scalar(x)]
+            if sub:
+                sub[0] = pad + "  - " + sub[0].strip()
+            lines += sub
+        return lines
+    return [f"{head}: {_scalar(v)}" if key else pad + _scalar(v)]
+
+
+def compact_json(obj, counter: Callable[[str], int] = estimate_tokens) -> str:
+    """The smaller of minified JSON and the table form, by token count."""
+    mini = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+    try:
+        table = "\n".join(_encode_compact(obj))
+    except Exception:
+        return mini
+    return table if counter(table) < counter(mini) * 0.95 else mini
+
+
+def slim_tool_output(text: str, max_items: int = 20, max_lines: int = 60, fmt: str = "auto",
+                     counter: Callable[[str], int] = estimate_tokens) -> str:
     """Shrink tool results, API responses and logs before they enter a prompt
-    (in the spirit of rtk's command-output filters): minify JSON and drop empty
-    fields, cap long arrays, strip colour codes, fold repeated lines, keep errors."""
+    (in the spirit of rtk's command-output filters): drop empty JSON fields, cap long
+    arrays, write uniform arrays as tables when that is smaller (fmt="auto"; "json"
+    keeps minified JSON), strip colour codes, fold runs of similar lines keeping the
+    first and last, keep errors."""
     raw = text.strip()
     try:
-        obj = json.loads(raw)
-        return json.dumps(_prune_json(obj, max_items), separators=(",", ":"), ensure_ascii=False)
+        obj = _prune_json(json.loads(raw), max_items)
+        if fmt == "json":
+            return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+        return compact_json(obj, counter)
     except (ValueError, TypeError):
         pass
     lines = [_ANSI.sub("", l).rstrip() for l in raw.splitlines()]
     folded: List[str] = []
-    prev_key, count = None, 0
+    run: List[str] = []
+    prev_key = None
+
+    def close_run():
+        if len(run) >= 3:
+            folded.append(f"  ...({len(run) - 2} similar lines)")
+            folded.append(run[-1])
+        elif len(run) == 2:
+            folded.append(run[-1])
+
     for line in lines:
         key = re.sub(r"\d+", "#", line.strip())
         if key == prev_key:
-            count += 1
+            run.append(line)
             continue
-        if count > 1:
-            folded.append(f"  (previous line x{count})")
+        close_run()
         folded.append(line)
-        prev_key, count = key, 1
-    if count > 1:
-        folded.append(f"  (previous line x{count})")
+        run, prev_key = [line], key
+    close_run()
     folded = [l for l in folded if l.strip()]
     if len(folded) <= max_lines:
         return "\n".join(folded)
@@ -1224,6 +1418,72 @@ def slim_tool_output(text: str, max_items: int = 20, max_lines: int = 60) -> str
     middle = [l for l in folded[max_lines // 3: -max_lines // 3] if important.search(l)][: max_lines // 3]
     skipped = len(folded) - len(head) - len(tail) - len(middle)
     return "\n".join(head + middle + [f"...({skipped} lines skipped)"] + tail)
+
+
+_PY_DEF = re.compile(r"^(\s*)(?:async\s+def|def|class)\s+\w+")
+_BRACE_DEF = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:public|private|protected|internal|static|async|override|virtual|final|abstract|inline|unsafe|pub(?:\([^)]*\))?|\s)*"
+    r"(?:function\*?\s+\w+|fn\s+\w+|func\s+(?:\([^)]*\)\s*)?\w+|(?:const|let|var)\s+\w+\s*=\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*=>"
+    r"|[\w<>\[\],.?*&:\s]+\s+\w+\s*\([^;{}]*\)\s*(?:const\s*)?(?:->\s*[^{]+|:\s*[^{=]+|throws\s+[\w., ]+)?"
+    r"|\w+\s*\([^;{}]*\)\s*(?::\s*[^{=]+)?)\s*\{\s*$"
+)
+
+
+def code_outline(code: str, query: str = "", keep_matching: bool = True) -> str:
+    """Code as an outline: signatures, classes, imports and docstring first lines stay;
+    function bodies become "..." unless they mention a query term (idea from
+    DevProjex, llmtrim and codemap: an agent that needs a body can read the file)."""
+    q = set(_terms(query)) if keep_matching else set()
+    lines = code.split("\n")
+    out: List[str] = []
+    i = 0
+    py = sum(1 for l in lines if _PY_DEF.match(l)) >= sum(1 for l in lines if _BRACE_DEF.match(l))
+    while i < len(lines):
+        line = lines[i]
+        if py and _PY_DEF.match(line):
+            ind = len(_PY_DEF.match(line).group(1))
+            j = i
+            while j < len(lines) and not lines[j].rstrip().endswith(":"):
+                j += 1  # multi-line signature
+            out.extend(lines[i:j + 1])
+            k = j + 1
+            body = []
+            while k < len(lines) and (not lines[k].strip() or len(lines[k]) - len(lines[k].lstrip()) > ind):
+                body.append(lines[k])
+                k += 1
+            is_class = line.lstrip().startswith("class")
+            if is_class:
+                i = j + 1  # walk into the class body to outline its methods
+                continue
+            if q and q & set(_terms("\n".join(body))):
+                out.extend(body)
+            else:
+                first = next((b for b in body if b.strip()), "")
+                pad = " " * (ind + 4)
+                if re.match(r'\s*(?:[rubf]*"""|[rubf]*\'\'\')', first):
+                    doc = first.strip().strip("\"'rubf")
+                    out.append(f'{pad}"""{doc.split(". ")[0][:100]}"""' if doc else pad + "...")
+                out.append(pad + "...")
+            i = k
+            continue
+        if not py and _BRACE_DEF.match(line):
+            depth = line.count("{") - line.count("}")
+            k = i + 1
+            body = []
+            while k < len(lines) and depth > 0:
+                depth += lines[k].count("{") - lines[k].count("}")
+                body.append(lines[k])
+                k += 1
+            if q and q & set(_terms("\n".join(body))):
+                out.append(line)
+                out.extend(body)
+            else:
+                out.append(line.rstrip() + " ... }")
+            i = k
+            continue
+        out.append(line)
+        i += 1
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out))
 
 
 _TURN = re.compile(r"(?im)^(user|human|customer|assistant|ai|bot|agent|system)\s*:\s*")
@@ -1252,6 +1512,28 @@ def compress_history(history, query: str = "", budget: Optional[int] = None, kee
         return history
     recent = msgs[-keep_last:]
     older = msgs[:-keep_last]
+    # Drop older messages repeated later word for word, and older tool results
+    # superseded by a later call to the same tool (prompt-pruning-layer, sqz).
+    later = set()
+    tool_seen = set()
+    kept_older = []
+    for m in reversed(older + recent):
+        c = m["content"].strip()
+        tkey = None
+        if m.get("role") in ("tool", "function"):
+            tkey = m.get("name") or m.get("tool_call_id_name") or c.split("\n", 1)[0][:80]
+        if m in recent:
+            later.add(c)
+            if tkey:
+                tool_seen.add(tkey)
+            continue
+        if c in later or (tkey and tkey in tool_seen):
+            continue
+        later.add(c)
+        if tkey:
+            tool_seen.add(tkey)
+        kept_older.append(m)
+    older = list(reversed(kept_older))
     left = max(0, budget - sum(counter(m["content"]) for m in recent))
     older_total = sum(counter(m["content"]) for m in older) or 1
     out = []
@@ -1289,8 +1571,9 @@ class SlimResult:
 _CONTEXT_TAGS = r"documents?|context|data|sources?|search_results?|passages?|articles?|transcript|knowledge|reference|retrieved|notes?|kb"
 _HISTORY_TAGS = r"history|conversation|chat_history|chat|messages|dialogue"
 _TOOL_TAGS = r"tool_output|tool_result|tool_results|function_result|logs?|output|api_response|observation"
+_CODE_TAGS = r"code|file|files|source_code|codebase|repo|repository"
 _SEGMENT = re.compile(
-    r"<(?P<tag>(?:" + _CONTEXT_TAGS + "|" + _HISTORY_TAGS + "|" + _TOOL_TAGS + r"))(?P<attrs>\b[^>]*)>(?P<body>[\s\S]*?)</(?P=tag)\s*>",
+    r"<(?P<tag>(?:" + _CONTEXT_TAGS + "|" + _HISTORY_TAGS + "|" + _TOOL_TAGS + "|" + _CODE_TAGS + r"))(?P<attrs>\b[^>]*)>(?P<body>[\s\S]*?)</(?P=tag)\s*>",
     re.I,
 )
 
@@ -1329,8 +1612,20 @@ def _prune_examples(text: str, keep: int = 3) -> Tuple[str, int]:
     return re.sub(r"\n{3,}", "\n\n", text), len(drop)
 
 
+# One line added at the very end of a prompt (after the question, so cached prefixes
+# still match) to shorten answers. Output tokens cost several times input tokens, and
+# a 2026 study of 9 models found output compression 1.7x cheaper on average where
+# input compression of the question raised cost (CAVEWOMAN). Wording is promptslim's own.
+ANSWER_STYLES = {
+    "short": "Answer briefly. No preamble; don't restate the question.",
+    "terse": "Answer tersely: no preamble, no restating, fragments OK. Keep code, numbers, names, citations and warnings exact.",
+    "keywords": "Answer with the key words or number only, then citations if asked. Keep code and warnings exact.",
+}
+
+
 def slim(text: str, query: str = "", budget: Optional[int] = None, level: str = "max",
-         max_examples: Optional[int] = 3, counter: Callable[[str], int] = estimate_tokens) -> SlimResult:
+         max_examples: Optional[int] = 3, counter: Callable[[str], int] = estimate_tokens,
+         auto: float = 0.4, answer: str = "") -> SlimResult:
     """Shrink a whole prompt toward a token budget, part by part:
     instructions get the rule rewrite, <documents>/<context> blocks keep only what the
     question needs, <history> keeps recent turns and the relevant older lines,
@@ -1346,17 +1641,39 @@ def slim(text: str, query: str = "", budget: Optional[int] = None, level: str = 
         holder = holder[: m.start("body")] + f"\x03SEG{idx}\x03" + holder[m.end("body"):]
     for idx, m in enumerate(segs):
         tag = m.group("tag").lower()
-        kind = "history" if re.fullmatch(_HISTORY_TAGS, tag) else "tool" if re.fullmatch(_TOOL_TAGS, tag) else "context"
+        kind = ("history" if re.fullmatch(_HISTORY_TAGS, tag) else "tool" if re.fullmatch(_TOOL_TAGS, tag)
+                else "code" if re.fullmatch(_CODE_TAGS, tag) else "context")
         bodies.append((kind, tag, m.group("body")))
     # 1. instructions (everything outside the segments)
     instr = holder
     removed_examples = 0
     if max_examples is not None and level == "max":
         instr, removed_examples = _prune_examples(instr, max_examples)
-    opt = optimize(instr, level, counter)
-    instr_out = opt.optimized
+    # The question itself stays word for word: compressing it makes models answer
+    # longer and worse (CAVEWOMAN, EMNLP 2026), and it is usually a few tokens.
+    q_text = query if query and len(query) >= 8 and query in instr else ""
+    if q_text:
+        instr = instr.replace(q_text, "\x03QRY\x03")
+    strip_marks = lambda t: re.sub(r"\x03SEG\d+\x03", "", t.replace("\x03QRY\x03", q_text))
+    original_instr = strip_marks(instr)  # after example pruning, which is reported separately
+    # Fall back level by level if a rewrite would lose a rule (checked, not assumed).
+    ladder = [lv for lv in ("max", "aggressive", "safe") if lv in LEVELS and
+              (lv == level or list(LEVELS).index(lv) < list(LEVELS).index(level))]
+    ladder = sorted(ladder, key=lambda lv: -list(LEVELS).index(lv))
+    level_used, instr_out, chk = "none", holder, None
+    for lv in ladder:
+        cand = optimize(instr, lv, counter).optimized
+        c = check_preservation(original_instr, strip_marks(cand))
+        if c.passed:
+            level_used, instr_out, chk = lv, cand, c
+            break
+    if chk is None:  # nothing passed: keep the instructions as they were
+        instr_out = instr
+        chk = check_preservation(original_instr, original_instr)
+    instr_out = instr_out.replace("\x03QRY\x03", q_text)
     parts.append({"part": "instructions", "before": counter(re.sub(r"\x03SEG\d+\x03", "", holder)),
-                  "after": counter(re.sub(r"\x03SEG\d+\x03", "", instr_out)), "examples_removed": removed_examples})
+                  "after": counter(re.sub(r"\x03SEG\d+\x03", "", instr_out)), "examples_removed": removed_examples,
+                  "level": level_used})
     # 2. segments
     seg_before = [counter(b) for _, _, b in bodies]
     fixed = counter(re.sub(r"\x03SEG\d+\x03", "", instr_out))
@@ -1372,16 +1689,24 @@ def slim(text: str, query: str = "", budget: Optional[int] = None, level: str = 
             out = slim_tool_output(body)
             if share is not None and counter(out) > share:
                 out = compress_context(out, query, budget=share, counter=counter).compressed
+        elif kind == "code":
+            out = body if share is None or counter(body) <= share else code_outline(body, query)
         elif kind == "history":
             out = compress_history(body, query, budget=share if share is not None else nb // 2, counter=counter)
         else:
-            out = compress_context(body, query, budget=share, ratio=None if share else 0.35, counter=counter).compressed
+            out = compress_context(body, query, budget=share, ratio=None if share else 0.35, counter=counter,
+                                   auto=auto).compressed
         lead = "\n" if body.startswith("\n") else ""
         trail = "\n" if body.endswith("\n") else ""
         new_bodies.append(lead + out.strip() + trail)
         parts.append({"part": f"<{tag}> ({kind})", "before": nb, "after": counter(out)})
     result = re.sub(r"\x03SEG(\d+)\x03", lambda m: new_bodies[int(m.group(1))], instr_out)
-    chk = check_preservation(re.sub(r"\x03SEG\d+\x03", "", holder), re.sub(r"\x03SEG\d+\x03", "", instr_out)).to_dict()
+    if answer:
+        if answer not in ANSWER_STYLES:
+            raise ValueError(f"answer must be one of {sorted(ANSWER_STYLES)}")
+        result = result.rstrip() + "\n" + ANSWER_STYLES[answer] + "\n"
+        parts.append({"part": f"answer style ({answer})", "before": 0, "after": counter(ANSWER_STYLES[answer])})
+    chk = check_preservation(original_instr, re.sub(r"\x03SEG\d+\x03", "", instr_out)).to_dict()
     return SlimResult(result, before, counter(result), query, parts, chk)
 
 
@@ -1621,6 +1946,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sl.add_argument("--query", default="", help="the question/task; found automatically if omitted")
     sl.add_argument("--level", choices=sorted(LEVELS), default="max")
     sl.add_argument("--keep-examples", type=int, default=3)
+    sl.add_argument("--fill", action="store_true", help="use the whole budget (default stops early once the question is covered)")
+    sl.add_argument("--answer", choices=["", "short", "terse", "keywords"], default="", help="add one line at the end that shortens answers (output tokens)")
     sl.add_argument("--out")
     sl.add_argument("--json", action="store_true")
     cx = sub.add_parser("context", help="keep only the sentences of a document that a question needs")
@@ -1628,10 +1955,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     cx.add_argument("--query", default="")
     cx.add_argument("--budget", type=int)
     cx.add_argument("--ratio", type=float)
+    cx.add_argument("--fill", action="store_true", help="use the whole budget (default stops early once the question is covered)")
     to = sub.add_parser("tool-output", help="shrink JSON, logs or command output before it goes into a prompt")
     to.add_argument("file")
     to.add_argument("--max-items", type=int, default=20)
     to.add_argument("--max-lines", type=int, default=60)
+    to.add_argument("--format", choices=["auto", "json"], default="auto", help="auto writes uniform JSON arrays as tables when smaller")
+    ol = sub.add_parser("outline", help="code as signatures and docstrings; bodies kept only where they match --query")
+    ol.add_argument("file")
+    ol.add_argument("--query", default="")
     sc = sub.add_parser("scan", help="find the prompts in a project and rank them by size")
     sc.add_argument("folder", nargs="?", default=".")
     sc.add_argument("--json", action="store_true")
@@ -1676,7 +2008,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(r.to_dict(), indent=2, ensure_ascii=False))
         return 0 if r.passed else 2
     if args.cmd == "slim":
-        r = slim(_read(args.file), args.query, args.budget, args.level, args.keep_examples)
+        r = slim(_read(args.file), args.query, args.budget, args.level, args.keep_examples, auto=0.0 if args.fill else 0.4, answer=args.answer)
         if args.out:
             with open(args.out, "w", encoding="utf-8") as fh:
                 fh.write(r.prompt)
@@ -1695,13 +2027,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"instruction preservation check: {'PASS' if r.check['passed'] else 'FAIL ' + str(r.check['missing'])}", file=sys.stderr)
         return 0 if r.check["passed"] else 2
     if args.cmd == "context":
-        r = compress_context(_read(args.file), args.query, args.budget, args.ratio)
+        r = compress_context(_read(args.file), args.query, args.budget, args.ratio, auto=0.0 if args.fill else 0.4)
         print(r.compressed)
         print(f"tokens (est.): {r.tokens_before} -> {r.tokens_after} (-{r.saved_pct:.1f}%), kept {r.kept_sentences}/{r.total_sentences} sentences", file=sys.stderr)
         return 0
     if args.cmd == "tool-output":
         t = _read(args.file)
-        out = slim_tool_output(t, args.max_items, args.max_lines)
+        out = slim_tool_output(t, args.max_items, args.max_lines, fmt=args.format)
+        print(out)
+        print(f"tokens (est.): {estimate_tokens(t)} -> {estimate_tokens(out)}", file=sys.stderr)
+        return 0
+    if args.cmd == "outline":
+        t = _read(args.file)
+        out = code_outline(t, args.query)
         print(out)
         print(f"tokens (est.): {estimate_tokens(t)} -> {estimate_tokens(out)}", file=sys.stderr)
         return 0

@@ -43,6 +43,6 @@ def test_mcp_tools():
 
     srv = build()
     names = {t.name for t in asyncio.run(srv.list_tools())}
-    assert {"optimize_prompt", "analyze_prompt", "check_preservation", "ab_test", "count_tokens", "scan_project", "slim_prompt", "compress_context"} <= names
+    assert {"optimize_prompt", "analyze_prompt", "check_preservation", "ab_test", "count_tokens", "scan_project", "slim_prompt", "compress_context", "slim_tool_output", "outline_code"} <= names
     out = asyncio.run(srv.call_tool("optimize_prompt", {"text": "Please, in order to win, play."}))
     assert "to win" in json.dumps(out, default=str)

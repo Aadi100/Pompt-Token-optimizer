@@ -27,11 +27,13 @@ Then start a new session in your AI tool and ask: "optimize the prompts in this 
 ## Biggest cuts: `slim`
 
 ```bash
-promptslim slim prompt.txt --budget 150 --out slim.txt   # whole prompt to a token budget
+promptslim slim prompt.txt --budget 250 --out slim.txt     # whole prompt; budget is a ceiling
+promptslim slim prompt.txt --budget 250 --answer terse     # also shorten the answers (output tokens)
 promptslim context doc.txt --query "the question" --budget 150
-promptslim tool-output build.log                          # JSON and logs
+promptslim tool-output response.json                        # JSON and logs
+promptslim outline src/app.py --query "login bug"           # code as an outline
 ```
-`slim` keeps every instruction (rewritten tersely, checked), keeps only the document sentences the question needs, the last chat turns, the important log lines, and 3 varied examples. Measured on a 1,292-token RAG prompt: 193 tokens, answer still present 95% of the time (`RESULTS.md`). In code: `compress_context(doc, question, budget)` in Python or `compressContext(doc, {query, budget})` in JS.
+`slim` rewrites instructions tersely (checked rule by rule, with automatic fallback), keeps the question word for word, keeps only the document sentences the question needs together with their headings and `[doc N]` labels, the last chat turns without repeats, the important log lines, JSON arrays as compact tables, code as outlines, and 3 varied examples. Measured on held-out SQuAD questions: documents 1,093 -> 133 tokens with the answer kept 98%; a 1,292-token RAG prompt -> 204 tokens with the answer kept 97% (`RESULTS.md`). In code: `compress_context(doc, question, budget)` in Python or `compressContext(doc, {query, budget})` in JS.
 
 ## How "no quality loss" is handled
 
@@ -41,6 +43,6 @@ Checked, not promised:
 
 Models are `provider:model`: `anthropic:`, `openai:`, `gemini:`, `mistral:`, `groq:`, `openrouter:`, `deepseek:`, `together:`, `ollama:` (local), `compat:` (any OpenAI-compatible server), `litellm:`, `mock`. Token counts use the provider's tokenizer when reachable; otherwise a built-in estimate tuned to OpenAI's o200k tokenizer (about 3% mean error).
 
-Live check with your own key: `python bench/live_bench.py --model deepseek:deepseek-chat --n 30` compares answers and input+output tokens.
+Live check with your own key: `python bench/live_bench.py --model deepseek:deepseek-chat --n 30` compares answers and input+output tokens for original, slim, slim+short and slim+terse.
 
-See `SETUP.md` (per-tool details), `RESULTS.md` (measured savings), `RESEARCH.md` (sources), `CREDITS.md` (projects that shaped the methods).
+See `SETUP.md` (per-tool details), `RESULTS.md` (measured savings), `RESEARCH.md` (sources), `CREDITS.md` (projects that shaped the methods), `RESEARCH_TOOLS.md` (31 optimizers compared).

@@ -1,5 +1,23 @@
 # Sample results
 
+## Round 7 (v0.8.0): ideas from 31 other optimizers
+
+Same keyless SQuAD 2.0 test as round 6, held-out questions 0-100.
+
+| Part | v0.7.0 | v0.8.0 | What changed |
+|---|---|---|---|
+| Documents, budget 150 | 1,093 -> 141 tokens, answer kept 96% | 1,093 -> 108 (90% cut), 96% | stops once the question is covered |
+| Documents, budget 250 | 1,093 -> 238, 99% | 1,093 -> 133 (88% cut), 98% | same |
+| Labelled documents (`[doc N]`, `Source N:`, `<doc>`), answer under the right label | 44-60% | 95-98% | headings and labels kept with sentences |
+| Whole RAG prompt, AI instruction rewrite, budget 250 | - | 1,292 -> 204 (84% cut), answer kept 97% | |
+| Whole RAG prompt, AI rewrite, budget 200 | 1,292 -> 193, 95% | 1,292 -> 179 (86% cut), 92% | |
+| GitHub search API JSON (repos) | 36,522 (minified) | 27,935 (-24%) | header + rows for uniform arrays |
+| TOON's benchmark repos JSON | 11,703 (minified) | 8,685 (-26%) | same |
+| Code (promptslim's own Python / JS) | kept whole | -72% / -55% | outline unless a body matches the question |
+
+Also new: the question stays word for word; a rewrite that would lose a rule falls back to a safer level automatically; repeated messages and superseded tool results leave chat history; log runs keep their first and last line; `--answer short|terse|keywords` adds one line at the end to shorten answers. Output savings need a live model: `bench/live_bench.py` compares original, slim, slim+short and slim+terse on answers and input+output tokens.
+
+
 ## Round 6 (v0.7.0): the 1000 -> 150 goal
 
 Measured offline, no API key. Quality check: SQuAD 2.0 questions, each with its answer paragraph hidden among other paragraphs from the same article (~1,100 tokens). "Answer kept" = the gold answer is still in the compressed text. Tuning used questions 100-300; the numbers below are on the held-out questions 0-100.
